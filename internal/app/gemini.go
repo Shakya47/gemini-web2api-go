@@ -1358,6 +1358,7 @@ func readBodyWithWatchdogs(body io.ReadCloser, onLine func(string) error, start 
 				return
 			case now := <-t.C:
 				if firstToken > 0 && !seenContent.Load() && now.Sub(start) >= firstToken {
+					logf("[watchdog] first-token fired at %.0fs (no content in %.0fs budget)", now.Sub(start).Seconds(), firstToken.Seconds())
 					mu.Lock()
 					firedErr = errFirstTokenTimeout
 					mu.Unlock()
@@ -1369,6 +1370,7 @@ func readBodyWithWatchdogs(body io.ReadCloser, onLine func(string) error, start 
 					idleFor := now.Sub(last)
 					mu.Unlock()
 					if idleFor >= idle {
+						logf("[watchdog] idle fired at %.0fs (no activity for %.0fs)", now.Sub(start).Seconds(), idleFor.Seconds())
 						mu.Lock()
 						firedErr = errIdleTimeout
 						mu.Unlock()

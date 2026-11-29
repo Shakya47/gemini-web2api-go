@@ -878,6 +878,12 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		HexID: mc.HexID, Mode: mc.Mode, Think: mc.thinkWire(),
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
+	hasVisible := func(line string) bool {
+		if onDelta != nil || onReasoning != nil {
+			return tracker.emitted != "" || rtracker.emitted != ""
+		}
+		return hasContentLine(line)
+	}
 	firstToken := time.Duration(rtCfg().FirstTokenTimeoutSec) * time.Second
 	if mc.Tool > 0 {
 		firstToken = 0
@@ -897,7 +903,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 			wcReq.Cookie = cookieStr
 			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, err = doGeminiRequestWithFirstTokenCtx(ctx, endpoint, body, geminiHeaders, proxyURL, firstToken, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequestWatchdogCtx(ctx, endpoint, body, geminiHeaders, proxyURL, firstToken, lineCB, hasVisible)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
 			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
@@ -1170,6 +1176,14 @@ func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[
 
 func doGeminiRequestWithFirstTokenCtx(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
 	firstToken time.Duration, onLine func(string) error) (int, []byte, int64, []string, error) {
+	return doGeminiRequestWatchdogCtx(ctx, endpoint, body, headers, proxyURL, firstToken, onLine, hasContentLine)
+}
+
+func doGeminiRequestWatchdogCtx(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
+	firstToken time.Duration, onLine func(string) error, hasContent func(string) bool) (int, []byte, int64, []string, error) {
+	if hasContent == nil {
+		hasContent = hasContentLine
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1226,7 +1240,7 @@ func doGeminiRequestWithFirstTokenCtx(ctx context.Context, endpoint, body string
 			return 0, nil, 0, nil, err
 		}
 		defer resp.Body.Close()
-		raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContentLine)
+		raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContent)
 		if err != nil {
 			return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 		}
@@ -1255,7 +1269,7 @@ func doGeminiRequestWithFirstTokenCtx(ctx context.Context, endpoint, body string
 		return 0, nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContentLine)
+	raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContent)
 	if err != nil {
 		return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 	}
@@ -1386,11 +1400,14 @@ func readBodyWithWatchdogs(body io.ReadCloser, onLine func(string) error, start 
 	if firstToken > 0 && hasContent != nil {
 		innerOnLine := onLine
 		wrappedOnLine = func(line string) error {
+			if innerOnLine != nil {
+				if err := innerOnLine(line); err != nil {
+					return err
+				}
+			}
 			if !seenContent.Load() && hasContent(line) {
 				seenContent.Store(true)
-			}
-			if innerOnLine != nil {
-				return innerOnLine(line)
+				logf("[watchdog] first content seen at %.0fs", time.Since(start).Seconds())
 			}
 			return nil
 		}

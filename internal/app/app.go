@@ -3,6 +3,7 @@ package app
 import (
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -158,6 +159,7 @@ func Run() {
 		mux.HandleFunc("/admin/api/config", requireAuth(handleAdminConfig))
 		mux.HandleFunc("/admin/api/cookies", requireAuth(handleAdminCookies))
 		mux.HandleFunc("/admin/api/cookies/", requireAuth(handleAdminCookieItem))
+		mux.HandleFunc("/admin/api/cookies/sync", requireAuth(handleAdminCookieSync))
 		mux.HandleFunc("/admin/api/queue/cancel", requireAuth(handleAdminCancelQueue))
 		mux.HandleFunc("/admin/api/queue/", requireAuth(handleAdminCancelQueue))
 		mux.HandleFunc("/admin/api/test", requireAuth(handleAdminTest))
@@ -172,6 +174,13 @@ func Run() {
 		Handler:      mux,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 0, // streaming responses can be long
+	}
+	// 先绑定端口再打印横幅：端口被占时不会印出 Listening，印出来时端口已经能连，
+	// 拉起本程序的父进程可以把 Listening 这一行当就绪信号（#101）。
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+		os.Exit(1)
 	}
 
 	cookieStatus := "none (anonymous)"
@@ -189,7 +198,7 @@ func Run() {
 	sort.Strings(modelNames)
 
 	fmt.Printf("gemini-web2api-go v%s\n", Version)
-	fmt.Printf("  Listening:   http://%s\n", addr)
+	fmt.Printf("  Listening:   http://%s:%d\n", cfg.Host, ln.Addr().(*net.TCPAddr).Port)
 	fmt.Printf("  Base URL:    http://localhost:%d/v1\n", cfg.Port)
 	fmt.Printf("  API key:     %s%s\n", maskKey(resolvedAPIKey),
 		map[bool]string{true: "  (locked by flag/env)", false: "  (mutable in admin UI)"}[apiKeyLocked])
@@ -217,7 +226,7 @@ func Run() {
 	fmt.Println()
 	warnEnvProxyIgnored()
 
-	if err := server.ListenAndServe(); err != nil {
+	if err := server.Serve(ln); err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}

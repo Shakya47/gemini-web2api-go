@@ -787,7 +787,7 @@ func errorBreakdown(since int64) []map[string]interface{} {
 // Query parameters:
 //   tail: number of log entries (default 100, max 1000)
 //   since_id: return entries with ID > since_id
-//   source: filter by subsystem (e.g. scheduler, rotate, cookie, context, bl)
+//   source: filter by subsystem (e.g. scheduler, rotate, cookie, context, bl, db)
 //   level: filter by level (INFO, WARN, ERROR)
 //   q: search keyword
 //   format: "text" (returns plain text logs) or "json" (default, structured JSON)
@@ -839,4 +839,3 @@ func handleAdminLogs(w http.ResponseWriter, r *http.Request) {
 		"items": entries,
 	})
 }
-

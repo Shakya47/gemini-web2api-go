@@ -77,6 +77,9 @@ type Config struct {
 	// 重试。0 = 关（默认）。总超时（request_timeout_sec）管不到"首字节到了但之后挂着"，
 	// 这个补那个缺口。只老协议（StreamGenerate）生效，见 gemini.go 的 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// 首字内容超时（秒）：老协议开流后连续这么多秒没收到任何正文或思考帧就掐断重试一次
+	// （上游卡死时仍会每 ~60s 发 [{"37":[0]}] 心跳刷新空闲看门狗，需要独立看首字）。0 = 关。
+	FirstTokenTimeoutSec int `json:"first_token_timeout_sec"`
 
 	// Request Scheduler & Queue Configuration
 	QueueEnabled      bool `json:"queue_enabled"`
@@ -133,6 +136,7 @@ func defaultConfig() Config {
 		StrictModel:            false,
 		StrictModelCooldownMin: 300,
 		StreamIdleTimeoutSec:   120,
+		FirstTokenTimeoutSec:   240,
 		QueueEnabled:           true,
 		QueueMaxDepth:          20,
 		PacingDelaySec:         20,

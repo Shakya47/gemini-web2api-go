@@ -878,6 +878,11 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		HexID: mc.HexID, Mode: mc.Mode, Think: mc.thinkWire(),
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
+	firstToken := time.Duration(rtCfg().FirstTokenTimeoutSec) * time.Second
+	if mc.Tool > 0 {
+		firstToken = 0
+	}
+	firstTokenRetries := 0
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
@@ -892,7 +897,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 			wcReq.Cookie = cookieStr
 			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, err = doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequestWithFirstTokenCtx(ctx, endpoint, body, geminiHeaders, proxyURL, firstToken, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
 			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
@@ -913,15 +918,22 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		if err != nil {
 			lastErr = err
 			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
-			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
+			// 空闲/首字超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
+			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) && !errors.Is(err, errFirstTokenTimeout) {
 				recordProxyResult(picked.ID, false, err.Error())
 			}
 			// 已经往客户端吐过内容就不能重试，否则会重复（思考链也算吐过）。
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if !retryAfterTimeout(err) {
+			if errors.Is(err, errFirstTokenTimeout) {
+				reqCap := time.Duration(rtCfg().RequestTimeout) * time.Second
+				if !shouldRetryFirstToken(firstTokenRetries, time.Since(t0), reqCap) {
+					logf("首字内容超时，重试预算已用尽，不再重试: %v", err)
+					break
+				}
+				firstTokenRetries++
+			} else if !retryAfterTimeout(err) {
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
@@ -1152,21 +1164,34 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL 
 
 func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
 	onLine func(string) error) (int, []byte, int64, []string, error) {
+	return doGeminiRequestWithFirstTokenCtx(ctx, endpoint, body, headers, proxyURL, 0, onLine)
+}
+
+func doGeminiRequestWithFirstTokenCtx(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
+	firstToken time.Duration, onLine func(string) error) (int, []byte, int64, []string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	sendAt := time.Now()
 	idle := time.Duration(rtCfg().StreamIdleTimeoutSec) * time.Second
+	headerLimit := idle
+	headerErr := errIdleTimeout
+	if firstToken > 0 && (headerLimit <= 0 || firstToken < headerLimit) {
+		headerLimit = firstToken
+		if idle <= 0 {
+			headerErr = errFirstTokenTimeout
+		}
+	}
 	reqCtx, cancelReq := context.WithCancel(ctx)
 	defer cancelReq()
 	var headerTimedOut atomic.Bool
 	startHeaderGuard := func() chan struct{} {
-		if idle <= 0 {
+		if headerLimit <= 0 {
 			return nil
 		}
 		done := make(chan struct{})
 		go func() {
-			t := time.NewTimer(idle)
+			t := time.NewTimer(headerLimit)
 			defer t.Stop()
 			select {
 			case <-done:
@@ -1195,12 +1220,12 @@ func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[
 		}
 		if err != nil {
 			if headerTimedOut.Load() && ctx.Err() == nil {
-				return 0, nil, 0, nil, errIdleTimeout
+				return 0, nil, 0, nil, headerErr
 			}
 			return 0, nil, 0, nil, err
 		}
 		defer resp.Body.Close()
-		raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+		raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContentLine)
 		if err != nil {
 			return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 		}
@@ -1224,12 +1249,12 @@ func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[
 	}
 	if err != nil {
 		if headerTimedOut.Load() && ctx.Err() == nil {
-			return 0, nil, 0, nil, errIdleTimeout
+			return 0, nil, 0, nil, headerErr
 		}
 		return 0, nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+	raw, ttfb, err := readBodyWithWatchdogs(resp.Body, onLine, sendAt, idle, firstToken, hasContentLine)
 	if err != nil {
 		return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 	}
@@ -1294,17 +1319,31 @@ func readBodyActivity(r io.Reader, onLine func(string) error, start time.Time, o
 // 只给老协议（StreamGenerate）用：新协议 processSession 的下行长轮询本来就约 60 秒空闲
 // 一次、靠 AID 重连，空闲是正常的，装了会误杀。
 func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.Time, idle time.Duration) ([]byte, int64, error) {
-	if idle <= 0 {
+	return readBodyWithWatchdogs(body, onLine, start, idle, 0, nil)
+}
+
+// readBodyWithWatchdogs wraps readBodyActivity with two independent watchdogs:
+// - idle: cancels if no non-whitespace line arrives within idle duration;
+// - firstToken: cancels with errFirstTokenTimeout if no line matching hasContent arrives
+//   within firstToken from start (protecting against upstream heartbeats like [{"37":[0]}]
+//   resetting the idle timer forever while emitting zero content).
+func readBodyWithWatchdogs(body io.ReadCloser, onLine func(string) error, start time.Time, idle, firstToken time.Duration, hasContent func(string) bool) ([]byte, int64, error) {
+	if idle <= 0 && firstToken <= 0 {
 		return readBody(body, onLine, start)
 	}
 	var mu sync.Mutex
 	last := time.Now()
-	fired := false
+	var firedErr error
+	var seenContent atomic.Bool
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	minInterval := idle
+	if firstToken > 0 && (minInterval <= 0 || firstToken < minInterval) {
+		minInterval = firstToken
+	}
 	go func() {
 		defer close(done)
-		tick := idle / 4
+		tick := minInterval / 4
 		if tick > time.Second {
 			tick = time.Second
 		}
@@ -1318,20 +1357,42 @@ func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.
 			case <-stop:
 				return
 			case now := <-t.C:
-				mu.Lock()
-				idleFor := now.Sub(last)
-				mu.Unlock()
-				if idleFor >= idle {
+				if firstToken > 0 && !seenContent.Load() && now.Sub(start) >= firstToken {
 					mu.Lock()
-					fired = true
+					firedErr = errFirstTokenTimeout
 					mu.Unlock()
 					body.Close() // 打断阻塞在 Read 上的 Scan
 					return
 				}
+				if idle > 0 {
+					mu.Lock()
+					idleFor := now.Sub(last)
+					mu.Unlock()
+					if idleFor >= idle {
+						mu.Lock()
+						firedErr = errIdleTimeout
+						mu.Unlock()
+						body.Close() // 打断阻塞在 Read 上的 Scan
+						return
+					}
+				}
 			}
 		}
 	}()
-	raw, ttfb, err := readBodyActivity(body, onLine, start, func() {
+	wrappedOnLine := onLine
+	if firstToken > 0 && hasContent != nil {
+		innerOnLine := onLine
+		wrappedOnLine = func(line string) error {
+			if !seenContent.Load() && hasContent(line) {
+				seenContent.Store(true)
+			}
+			if innerOnLine != nil {
+				return innerOnLine(line)
+			}
+			return nil
+		}
+	}
+	raw, ttfb, err := readBodyActivity(body, wrappedOnLine, start, func() {
 		mu.Lock()
 		last = time.Now()
 		mu.Unlock()
@@ -1339,12 +1400,12 @@ func readBodyWithIdle(body io.ReadCloser, onLine func(string) error, start time.
 	close(stop)
 	<-done
 	mu.Lock()
-	f := fired
+	fErr := firedErr
 	mu.Unlock()
-	if f {
+	if fErr != nil {
 		// 看门狗 Close 导致的读错误（"use of closed connection"之类）对上层没意义，
-		// 统一报成空闲超时。
-		return raw, ttfb, errIdleTimeout
+		// 统一报成对应的看门狗超时。
+		return raw, ttfb, fErr
 	}
 	return raw, ttfb, err
 }
@@ -1472,6 +1533,11 @@ var errUpstreamTimeout = errors.New("upstream timeout")
 // 要无条件重试，而不是被 retry_on_timeout=关 一起挡掉（那是给"等满总超时多半还超时"用的）。
 var errIdleTimeout = errors.New("upstream idle timeout (no chunk within stream_idle_timeout_sec)")
 
+// errFirstTokenTimeout marks streams that kept emitting only non-content keepalives
+// (e.g. [{"37":[0]}]) without producing text or reasoning within first_token_timeout_sec.
+// Intentionally excluded from isUpstreamTimeout so it can trigger a one-shot retry cleanly.
+var errFirstTokenTimeout = errors.New("upstream first-token timeout (no content within first_token_timeout_sec)")
+
 // isUpstreamTimeout 判断这次失败是不是上游超时（等满 request_timeout_sec 没收完）。
 // 两种 http 客户端（stdlib、tls-client 的 fhttp）超时都返回 Timeout()=true 的错误，
 // 连接建立超时也算在内：同一次重试仍走同一个出口，重发多半照样超时。
@@ -1490,6 +1556,18 @@ func isUpstreamTimeout(err error) bool {
 // request_timeout_sec 都没回完时，重发通常还是超时，关掉可省下几轮等待、尽快报错。
 func retryAfterTimeout(err error) bool {
 	return rtCfg().RetryOnTimeout || !isUpstreamTimeout(err)
+}
+
+// shouldRetryFirstToken caps first-token stall retries to 1 attempt and avoids
+// starting a retry when fewer than 30s remain in a normal (>60s) request timeout budget.
+func shouldRetryFirstToken(firstTokenRetries int, elapsed, reqCap time.Duration) bool {
+	if firstTokenRetries >= 1 {
+		return false
+	}
+	if reqCap > 60*time.Second && elapsed >= reqCap-30*time.Second {
+		return false
+	}
+	return true
 }
 
 // failureReplyInLine 判断这一帧是不是上游的出错话术回复。
@@ -1547,9 +1625,13 @@ func videoAccepted(tool int, raw string) bool {
 // 故意不复用 extractResponseText：那个会先 cleanGeminiText 掉代码产物，一个纯代码
 // 产物的回复在它眼里是空的，但那明明是上游正常出了内容。这里只问"有没有帧"，
 // 判断的是链路成没成功，不是内容合不合用。
+func hasContentLine(line string) bool {
+	return len(textsInLine(line)) > 0 || reasoningInLine(line) != ""
+}
+
 func hasContentFrame(raw string) bool {
 	for _, line := range strings.Split(raw, "\n") {
-		if len(textsInLine(line)) > 0 || reasoningInLine(line) != "" {
+		if hasContentLine(line) {
 			return true
 		}
 	}

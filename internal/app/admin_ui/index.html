@@ -1235,6 +1235,8 @@ const RT_GROUPS = [
         hint: '流式请求连续这么多秒没往客户端写东西，就发一次保活，防止前面的 nginx / Cloudflare / newapi 等中间层因连接空闲回 504。建议 15。代价：保活要先开流（HTTP 200），之后再失败只能在流里报错、拿不到 502/429 状态码，依赖状态码换渠道的客户端会受影响；秒级就失败的请求不受影响。非流式请求无效。0=关（默认）' },
       { k: 'stream_idle_timeout_sec', label: '空闲超时（秒）', type: 'int', min: 0, max: 600,
         hint: '上游开流后连续这么多秒一个 chunk 都不来，就掐断当瞬时错误重试。「上游超时」是整条请求的总时限，管不到"首字节秒级就到、之后两三分钟一个字不来"这种挂法——这个专补那个缺口，让卡住的请求几十秒就换一次而不是干等到总超时。掐断会无条件重试（不受「超时后重试」开关影响）。建议 60。设得太小会误伤慢模型（如 Argon 首字节本身就慢）。0=关（默认）' },
+      { k: 'first_token_timeout_sec', label: '首字内容超时（秒）', type: 'int', min: 0, max: 600,
+        hint: '开流后连续这么多秒没收到任何正文或思考内容就掐断并自动重发一次（默认 240）。上游卡死时仍会每 60 秒发一次 [{"37":[0]}] 心跳刷新空闲超时，这个专抓"只有心跳没有正文"的假活状态，仅在剩余总超时充足时重发一次。媒体生成模型不适用；0=关' },
     ],
   },
   {
@@ -2724,6 +2726,9 @@ const I18N_EN = {
   '复制': 'Copy',
   '生成随机 Key': 'Generate random key',
   '自定义': 'Custom',
+  '首字内容超时（秒）': 'First-token timeout (s)',
+  '开流后连续这么多秒没收到任何正文或思考内容就掐断并自动重发一次（默认 240）。上游卡死时仍会每 60 秒发一次 [{"37":[0]}] 心跳刷新空闲超时，这个专抓"只有心跳没有正文"的假活状态，仅在剩余总超时充足时重发一次。媒体生成模型不适用；0=关':
+    'Aborts and retries once if no response text or reasoning content arrives within this many seconds (default 240). Upstream stalls still emit [{"37":[0]}] keepalives every 60s that reset idle timeout; this catches heartbeat-only stalls and retries once if enough request timeout budget remains. Disabled for media tools; 0 = off',
   '调用示例': 'Example request',
   '部署配置': 'Deployment config',
   '监听': 'Listen',

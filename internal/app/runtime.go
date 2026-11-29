@@ -88,6 +88,10 @@ type RuntimeConfig struct {
 	// 之后 200 多秒一个 chunk 不来"落在它的射程之外；这个盯帧间间隔，补那个缺口。掐断当
 	// 瞬时错误重试（像空响应 1155），重发通常就拿到内容。只老协议生效，见 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// FirstTokenTimeoutSec 是在未收到任何正文/思考内容前允许等待的最长秒数。
+	// Google 卡死时仍会每 ~60s 发 [{"37":[0]}] 心跳刷新空闲超时；该超时盯首字内容到达，
+	// 超时后在总超时预算内自动重发一次，0 = 关。
+	FirstTokenTimeoutSec int `json:"first_token_timeout_sec"`
 
 	// Request Scheduler & Queue Settings
 	QueueEnabled      bool `json:"queue_enabled"`
@@ -131,6 +135,7 @@ var (
 			StrictModelCooldownMin: d.StrictModelCooldownMin,
 			StreamKeepaliveSec:     d.StreamKeepaliveSec,
 			StreamIdleTimeoutSec:   d.StreamIdleTimeoutSec,
+			FirstTokenTimeoutSec:   d.FirstTokenTimeoutSec,
 			QueueEnabled:           d.QueueEnabled,
 			QueueMaxDepth:          d.QueueMaxDepth,
 			PacingDelaySec:         d.PacingDelaySec,
@@ -174,6 +179,7 @@ func initRuntimeConfig() {
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
 		StreamKeepaliveSec:     cfg.StreamKeepaliveSec,
 		StreamIdleTimeoutSec:   cfg.StreamIdleTimeoutSec,
+		FirstTokenTimeoutSec:   cfg.FirstTokenTimeoutSec,
 		QueueEnabled:           cfg.QueueEnabled,
 		QueueMaxDepth:          cfg.QueueMaxDepth,
 		PacingDelaySec:         cfg.PacingDelaySec,
@@ -240,6 +246,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"strict_model_cooldown_min", c.StrictModelCooldownMin, 0, 10080},
 		{"stream_keepalive_sec", c.StreamKeepaliveSec, 0, 300},
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
+		{"first_token_timeout_sec", c.FirstTokenTimeoutSec, 0, 600},
 		{"queue_max_depth", c.QueueMaxDepth, 1, 200},
 		{"pacing_delay_sec", c.PacingDelaySec, 0, 300},
 		{"queue_heartbeat_sec", c.QueueHeartbeatSec, 1, 60},

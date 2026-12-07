@@ -50,6 +50,12 @@ var (
 	downgradeUntil = map[downgradeKey]time.Time{}
 )
 
+// quotaResetFn 查账号额度用完后的重置时间，便于测试替换。
+var quotaResetFn = accountQuotaReset
+
+// 冷却到重置时间之后再多等一会，免得刚好卡在重置那一秒又被降级。
+const quotaResetMargin = time.Minute
+
 func markDowngraded(accountID int64, mc ModelConfig, reported ...string) (time.Duration, bool) {
 	if accountID == 0 {
 		return 0, false

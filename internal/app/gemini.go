@@ -37,7 +37,7 @@ const (
 	// 发 mode 1 也回报 "4 Hydrogen"，不只付费号；匿名发 mode 1 回报 3.5 Flash-Lite。
 	// 来源：上游 issue #74 及公开 otAQ7b 清单样本（2026-11-13）：
 	// https://github.com/azrinaldi/gemini-stealth-bridge/blob/ace32031a4ba9576d9f1d913c996e03d9bb6d087/internal/gemini/registry_names_test.go
-	// 账号清单可能不同；匿名拿不到，所以跟 3.8 一样要登录（modelNeedsLogin 按 hexFlash38 判）。
+	// 匿名拿不稳：mode 1 回 Flash-Lite，mode 6 是 Auto、按问题挑（2026-11-30 实测），所以仍要登录。
 	hexHydrogen4 = hexFlash38
 	// 4 Argon（#35）：otAQ7b 清单里主 hex 95a4c0abcba24364、短名 Argon、代号 Argon4p0、
 	// 显示名 "4 Argon"。付费/Ultra 号专属。实测**真正选中它靠的是 MODE=8（header 下标 14 /
@@ -104,6 +104,11 @@ type ModelConfig struct {
 	// UpstreamAliases 仅用于已确认的上游改名：旧客户端名仍接受原显示名和新显示名。
 	// 显式请求新模型时不接受旧显示名，避免把尚未升级的账号当成新模型。
 	UpstreamAliases []string
+	// AnonMode >0 时，匿名请求（没带 cookie）发这个 mode 而不是 Mode。匿名和登录态下同一个 mode
+	// 拿到的模型不一样（2026-11-30 实测）：匿名 mode 1 = 3.5 Flash-Lite；匿名 mode 6 = 网页的 Auto，
+	// 按问题自己挑（"hi there" 6/6 回 4 Hydrogen，"Remember the code word … Reply only OK" 6/6 回 3.5 Flash-Lite）。
+	// 免费登录号 mode 1 和 mode 6 都回过 4 Hydrogen（只用简单问题测过）。
+	AnonMode int
 	// VideoAspect is the inner[55] aspect code for video: 16 = 16:9 (default), 17 = 9:16.
 	VideoAspect int
 	// PinAccountID forces the request onto one cookie-pool account (no fallback to
@@ -112,6 +117,14 @@ type ModelConfig struct {
 	// Cont, when set, sends this request as the next turn of an existing Gemini
 	// conversation (used for video extension: "reply to the video").
 	Cont *ConvRef
+}
+
+// wireMode 返回实际发出去的 mode（inner[79] / 模型 header 下标 14）：匿名且配了 AnonMode 时用它。
+func (mc ModelConfig) wireMode(signedIn bool) int {
+	if !signedIn && mc.AnonMode > 0 {
+		return mc.AnonMode
+	}
+	return mc.Mode
 }
 
 // ConvRef identifies the turn to continue: conversation id, the previous turn's
@@ -138,13 +151,15 @@ func (mc ModelConfig) thinkWire() int {
 // gemini-flash-lite 别名已移除：它们在服务端没有对应条目，留着只会让人
 // 以为有五种不同的模型可选。
 var Models = map[string]ModelConfig{
-	"gemini-3.6-flash":      {HexID: hexFlash36, Mode: 1, Upstream: "3.6 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "Flash route: 3.5 Flash-Lite when anonymous, 4 Hydrogen when signed in"},
-	"gemini-3.5-flash-lite": {HexID: hexFlashLite, Mode: 6, Upstream: "3.5 Flash-Lite", Desc: "Fastest, lightweight"},
+	// 匿名时：mode 1 固定回 3.5 Flash-Lite，mode 6 是 Auto（按问题在 4 Hydrogen 和 3.5 Flash-Lite 之间挑）。
+	// 默认模型匿名走 Auto，至少有机会拿到 Hydrogen；flash-lite 匿名走 mode 1，名实相符。
+	"gemini-3.6-flash":      {HexID: hexFlash36, Mode: 1, AnonMode: 6, Upstream: "3.6 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "Default Flash route: 4 Hydrogen when signed in; anonymously the web app's Auto (4 Hydrogen or 3.5 Flash-Lite, picked per question)"},
+	"gemini-3.5-flash-lite": {HexID: hexFlashLite, Mode: 6, AnonMode: 1, Upstream: "3.5 Flash-Lite", Desc: "Fastest, lightweight (anonymous; signed-in free accounts get 4 Hydrogen instead)"},
 	// 3.1 Pro 的位置（mode 3）现在是 4 Neon（2026-11-19 Ultra 号实测回报 "4 Neon"）。名字留着兼容老配置，
 	// 跟 gemini-4-neon 是同一条路由。11-16 那次 mode 3 在 Ultra 号上回报 3.5 Flash-Lite，当时清单里还没有 Neon。
 	"gemini-3.1-pro": {HexID: hexPro31, Mode: 3, Upstream: "3.1 Pro", UpstreamAliases: []string{"4 Neon"}, Desc: "alias of gemini-4-neon (upstream replaced 3.1 Pro with 4 Neon); needs a signed-in PAID/Ultra Google account"},
 	// 3.8 Flash：Google 把原 3.7 那个 hex 原地升级了（同 hex，服务端显示名从 3.7 变 3.8）。
-	// 现在服务端回报 "4 Hydrogen"，登录号（含免费号）都拿得到，匿名拿不到。
+	// 现在服务端回报 "4 Hydrogen"，登录号（含免费号）都拿得到。匿名没有稳定拿到它的 mode（mode 6 是 Auto）。
 	// gemini-3.7-flash 保留为别名（同 hex）。
 	"gemini-3.8-flash":  {HexID: hexFlash38, Mode: 1, Upstream: "3.8 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "Legacy Flash route, now 4 Hydrogen; needs a signed-in Google account"},
 	"gemini-3.7-flash":  {HexID: hexFlash38, Mode: 1, Upstream: "3.8 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "alias of gemini-3.8-flash (same route, now 4 Hydrogen)"},
@@ -169,7 +184,7 @@ var Models = map[string]ModelConfig{
 	// 实测 Ultra 号回报 "4 Hydrogen High"；免费号回报普通 "4 Hydrogen"（没有 High 档）。
 	"gemini-4-hydrogen-thinking": {HexID: hexHydrogen4, Mode: 1, Thinking: true, Upstream: "4 Hydrogen", Desc: "4 Hydrogen with extended thinking (High tier on paid accounts; free accounts get the normal tier); needs a signed-in cookie"},
 	// 4 Neon + 扩展思考：实测回报 "4 Neon High"，思考链走 [4][0][37][0][0]。
-	"gemini-4-neon-thinking": {HexID: hexNeon4, Mode: 3, Thinking: true, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon with extended thinking (High tier); needs a signed-in PAID/Ultra account"},
+	"gemini-4-neon-thinking": {HexID: hexNeon4, Mode: 3, Thinking: true, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon with extended thinking; currently answers at the normal tier (the request slot that stops Neon from hanging disables High); needs a signed-in PAID/Ultra account"},
 	// 4 Neon + 中等思考（Medium 档）：线值 4，服务端内部思考、不吐思考链，适合大上下文避免 8 分钟超时。
 	"gemini-4-neon-thinking-medium": {HexID: hexNeon4, Mode: 3, ThinkWire: thinkingMedium, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon at Medium thinking tier (thinks server-side, no reasoning_content); needs a signed-in PAID/Ultra account"},
 	// 4 Argon + 扩展思考：Mode=8（选 Argon）+ inner[80]=2（上游现在把这档叫 "High"）。
@@ -201,13 +216,11 @@ func hasCookie() bool {
 }
 
 // modelNeedsLogin 判断一个模型是否必须登录态才真正生效。匿名请求这批会被服务端
-// 静默降级：3.1 Pro / 3.8 Flash → 3.5 Flash-Lite；思考链消失；媒体工具变成一句
-// "Are you signed in?" 文本。是「没 cookie 时排除哪些模型」和「#20 匿名优先要不要
-// 占一个 cookie 账号」共用的单一判据。
+// 静默换成别的模型、思考链消失、媒体工具变成一句 "Are you signed in?" 文本。是
+// 「没 cookie 时排除哪些模型」和「#20 匿名优先要不要占一个 cookie 账号」共用的单一判据。
 //
-// 按 HexID + Thinking + Tool 判，跟旧的按模型名（3.1-pro/3.8-flash/3.7-flash）判
-// 逐模型核对等价：那三个正名的 HexID 就是 hexPro31 / hexFlash38，其余登录模型都被
-// Thinking 或 Tool 覆盖。
+// 按 HexID + Thinking + Tool 判：Hydrogen 和付费档的 hex（Pro/Neon/Carbon）一律要登录，
+// 其余登录模型都被 Thinking 或 Tool 覆盖。
 func modelNeedsLogin(mc ModelConfig) bool {
 	return mc.HexID == hexPro31 || mc.HexID == hexFlash38 || mc.HexID == hexArgon4 || mc.HexID == hexNeon4 || mc.Thinking || mc.ThinkWire > 0 || mc.Tool > 0
 }
@@ -220,6 +233,48 @@ func anonFirstEligible(mc ModelConfig, hasAttachment bool) bool {
 	return rtCfg().AnonFirst && !hasAttachment && !modelNeedsLogin(mc)
 }
 
+// applyMode8Slots：4 Argon（mode 8）按浏览器 processSession 抓包补齐槽位（protobuf 字段 N == inner[N-1]，
+// 2026-11-09 实测）。不补的话付费号上请求会挂起没有回应。BotGuard 槽位 inner[3]/[4] 留空。
+//
+// 起作用的是 inner[49]=40（2026-11-16 Ultra 号，同一程序逐槽交替实测）：带它 15/15 成功，
+// 只带另外 7 个槽 0/3，什么都不带 9/27。代价是它会关掉思考档——带它时 -thinking 回报普通
+// "4 Carbon"，不带才回 "4 Carbon High"。两者怎么兼得要浏览器选 High 时的上行帧才能对，
+// 现在先保证不挂。其余 7 个槽照抓包保留，单独测过无害。
+func applyMode8Slots(inner []interface{}) {
+	inner[6] = []interface{}{1}
+	inner[30] = []interface{}{}
+	inner[49] = 40
+	inner[68] = 2
+	inner[83] = 1
+	inner[91] = 1
+	inner[96] = 1
+	inner[98] = 1
+}
+
+// applyNoHangSlots 给付费号容易挂起的 mode 补槽。signedIn 为真表示这次带登录 cookie，
+// paid 为真表示查到这个号是付费档（jSf9Qc 档位 > 1，见 tier.go），tw 是思考档（header 下标 15）。
+func applyNoHangSlots(inner []interface{}, mode int, signedIn, paid bool, tw int) {
+	if mode == 8 {
+		applyMode8Slots(inner)
+	}
+	// 付费号的 mode 1（4 Hydrogen）/ mode 6（付费号上是 Auto，实测也回报 4 Hydrogen）不带
+	// botguard 时会时不时挂起（#118）。2026-12-02 Ultra 号新旧两版同窗交替各 5 次：不带 49
+	// Hydrogen 一次拖到 48 秒、mode 6 一次 60 秒超时另两次 37 / 48 秒；带 40 全部 5-9 秒。
+	// 看图请求不带 49 这轮 5/5 正常，但它走的也是 mode 1，一并补上。
+	// 思考档不补：不带 49 的 Hydrogen High 这轮 5/5、11-30 3/3 都没挂，带了反而回报普通档。
+	// 免费号不补：免费号不带 49 正常，补了只会让临时对话失效。档位查不到按免费号处理。
+	if signedIn && paid && (mode == 1 || mode == 6) && tw == thinkingNormal {
+		inner[49] = 40
+	}
+	// 4 Neon（mode 3）同理：付费号上不带 botguard（inner[3]/[4]）就挂，inner[49]=40 绕得过去。
+	// 2026-11-30 Ultra 号同一程序交替：不带 49 普通 0/5、-thinking 0/3 全挂到超时；带 40 普通
+	// 5/5、-thinking 3/3，但 -thinking 只回报普通 "4 Neon"（High 没了）。Neon 只有付费号能用，
+	// 所以不用查档位。只在登录态发：匿名带 49=40 会 0.2 秒回空响应。
+	if mode == 3 && signedIn {
+		inner[49] = 40
+	}
+}
+
 // temporaryChatEligible 判断这次请求该不该走网页端原生「临时对话」（inner[45]=1，#34）。
 //
 // 与 multi_turn 冲突：临时对话不进会话列表，而 multi_turn 要按历史认出续接、靠服务端
@@ -228,6 +283,14 @@ func anonFirstEligible(mc ModelConfig, hasAttachment bool) bool {
 // 发 inner[45] 是没验过的无谓偏离。
 func temporaryChatEligible() bool {
 	return rtCfg().TemporaryChat && !rtCfg().MultiTurn
+}
+
+// temporaryChatFor 在 temporaryChatEligible 之上再排除视频和音乐：这两种的产物下载链只在
+// hNvQHb 会话历史里，而临时对话的会话 hNvQHb 只回一个空壳（2026-12-03 Ultra 号，#102：
+// 视频开临时对话 3/3 取回失败、hNvQHb 约 266 字节无下载链，只去掉 inner[45] 那次取回 MP4；
+// 音乐同样失败）。生图不受影响，链接在生成响应里。不留会话改由取回后的自动删会话兜底。
+func temporaryChatFor(tool int) bool {
+	return temporaryChatEligible() && tool != toolVideo && tool != toolMusic
 }
 
 // availableModels 返回当前配置下值得暴露的模型。
@@ -392,17 +455,63 @@ func releaseSlot(proxyID int64) {
 // 比对。帧之间偶尔不满足前缀关系（模型改写、或 clean 掉的 artifact 落在边界
 // 上），这时宁可跳过也不能发——发了就等于把重复内容推给客户端，而已发出的
 // 内容收不回来。漏掉的部分由调用方在结束时用 remainingText 补齐。
-type deltaTracker struct{ emitted string }
+//
+// 已知的一种改写：上游吐 URL 途中先把半截包成 `[http://10.9](http://10.9)`，下一帧
+// 再改成完整链接（#111）。半截链接一旦发出，之后每帧都对不上前缀，整段正文被丢掉。
+// 所以帧尾还没稳定的 URL / 自动链接先扣住不发（trimUnstableTrailingLink），等后面的
+// 字符到了再发；回复真以 URL 结尾的，由收尾的 remainingOf 补发。
+type deltaTracker struct {
+	emitted  string
+	diverged bool // 已记过一次前缀失配，避免每帧刷日志
+}
+
+var (
+	trailingAutoLinkRe = regexp.MustCompile(`\[https?://[^\s\]]+\]\(https?://[^\s)]+\)$`)
+	trailingOpenLinkRe = regexp.MustCompile(`\[https?://[^\s\]]*(?:\]\([^)]*)?$`)
+	trailingBareURLRe  = regexp.MustCompile(`https?://[^\s)\]>` + "`" + `"'<]+$`)
+	// 帧尾半截的引用标记（[ / [cite / [cite: 1 …）：下一帧补全后会被 stripCiteMarkers 删掉，
+	// 先发出去就跟已发正文对不上前缀了。
+	trailingCiteRe     = regexp.MustCompile(`\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$`)
+)
+
+// trimUnstableTrailingLink 去掉帧尾还没稳定的 URL / Markdown 自动链接片段（来自 #111）。
+func trimUnstableTrailingLink(s string) string {
+	for _, re := range []*regexp.Regexp{trailingAutoLinkRe, trailingOpenLinkRe, trailingBareURLRe, trailingCiteRe} {
+		if loc := re.FindStringIndex(s); loc != nil {
+			return s[:loc[0]]
+		}
+	}
+	return s
+}
 
 // Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增或无法安全 diff 时返回 ""。
+// 前缀失配时不猜续发点（猜错会给客户端发重复或缺字的内容），只记一条日志：位置和长度
+// 够判断是哪种改写，不含正文。
 func (d *deltaTracker) Push(fullText string) string {
-	cleaned := cleanGeminiText(fullText)
-	if len(cleaned) <= len(d.emitted) || !strings.HasPrefix(cleaned, d.emitted) {
+	safe := trimUnstableTrailingLink(cleanGeminiText(fullText))
+	if len(safe) <= len(d.emitted) {
 		return ""
 	}
-	delta := cleaned[len(d.emitted):]
-	d.emitted = cleaned
+	if !strings.HasPrefix(safe, d.emitted) {
+		if !d.diverged {
+			d.diverged = true
+			logf("[stream] 上游改写了已发出的正文，之后的增量无法安全转发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节",
+				len(d.emitted), len(safe), commonPrefixLen(safe, d.emitted))
+		}
+		return ""
+	}
+	delta := safe[len(d.emitted):]
+	d.emitted = safe
 	return delta
+}
+
+func commonPrefixLen(a, b string) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
 }
 
 // pinnedAccountError 表示 PinAccountID 指定的号用不了：Err 为 nil 是号被删 / 停用，
@@ -665,27 +774,32 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		geminiBase(authUser), currentBL(proxyURL), reqid,
 	)
 
-	// 图片附件：上传要 cookie，而且必须走跟正式请求同一个出口，所以排在这里。
+	// 附件上传要 cookie，而且必须走跟正式请求同一个号、同一个出口，所以排在这里。
 	if len(pending) > 0 {
 		if cookieStr == "" {
-			return attrib(fmt.Errorf("image input needs a Google account cookie: " +
+			return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
 				"anonymous uploads succeed but referencing them in a conversation is " +
 				"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
 		}
-		nImg, nVid := 0, 0
+		nImg, nVid, nAudio, nFile := 0, 0, 0, 0
 		for _, u := range pending {
-			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name)
+			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name, u.Mime)
 			if uerr != nil {
 				return attrib(fmt.Errorf("上传附件 %s 失败: %w", u.Name, uerr))
 			}
 			files = append(files, fileRef{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime})
-			if u.Kind == 2 {
-				nVid++
-			} else {
+			switch {
+			case u.Kind == 1:
 				nImg++
+			case u.Kind == 2:
+				nVid++
+			case strings.HasPrefix(u.Mime, "audio/"):
+				nAudio++
+			default:
+				nFile++
 			}
 		}
-		logf("[vision] 上传了 %d 张图 / %d 个视频", nImg, nVid)
+		logf("[attachments] 上传了 %d 张图 / %d 个视频 / %d 个音频 / %d 个文件", nImg, nVid, nAudio, nFile)
 	}
 
 	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
@@ -707,7 +821,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	if len(files) > 0 {
 		// 形状逐字取自浏览器抓包：
 		//   [[[路径, 类型, null, mime], "文件名", null×6, [0]], …]
-		// 类型位是 1=图片 / 3=文本文件 —— 拿 1 传文本文件等于告诉服务端"这是张图"。
+		// 类型位是 1=图片 / 2=视频 / 3=普通文件 / 4=音频。
 		refs := make([]interface{}, 0, len(files))
 		for _, f := range files {
 			kind := f.Kind
@@ -751,8 +865,9 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	inner[41] = []interface{}{1}
 	// 临时对话（#34）：inner[45]=1 让这条不进账号的会话列表、不入训练。只在有登录
 	// cookie 时发——匿名本就不落账号，发了也没意义且没验过。multi_turn 开着时
-	// temporaryChatEligible 直接为假（两者冲突，见那里）。
-	if temporaryChatEligible() && cookieStr != "" {
+	// temporaryChatEligible 直接为假（两者冲突，见那里）。视频、音乐不发，见 temporaryChatFor。
+	tempChat := temporaryChatFor(mc.Tool) && cookieStr != ""
+	if tempChat {
 		inner[45] = 1
 	}
 	inner[53] = 0
@@ -760,7 +875,8 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	inner[59] = reqUUID
 	inner[61] = []interface{}{}
 	inner[68] = 1
-	inner[79] = mc.Mode
+	mode := mc.wireMode(cookieStr != "")
+	inner[79] = mode
 	tw := mc.thinkWire()
 	inner[80] = tw
 	inner[91] = 0
@@ -768,27 +884,15 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	// 4 Argon（mode 8）：按浏览器 processSession 抓包补齐槽位（protobuf 字段 N == inner[N-1]，
-	// 2026-11-09 实测）。不补的话付费号上请求会挂起没有回应。BotGuard 槽位 inner[3]/[4] 留空。
-	//
-	// 起作用的是 inner[49]=40（2026-11-16 Ultra 号，同一程序逐槽交替实测）：带它 15/15 成功，
-	// 只带另外 7 个槽 0/3，什么都不带 9/27。代价是它会关掉思考档——带它时 -thinking 回报普通
-	// "4 Carbon"，不带才回 "4 Carbon High"。两者怎么兼得要浏览器选 High 时的上行帧才能对，
-	// 现在先保证不挂。其余 7 个槽照抓包保留，单独测过无害。
-	if mc.Mode == 8 {
-		inner[6] = []interface{}{1}
-		inner[30] = []interface{}{}
-		inner[49] = 40
-		inner[68] = 2
-		inner[83] = 1
-		inner[91] = 1
-		inner[96] = 1
-		inner[98] = 1
-	}
+	applyNoHangSlots(inner, mc.Mode, cookieStr != "",
+		cookieStr != "" && paidAccount(cookieStr, sapisid, xsrfToken, proxyURL, authUser), tw)
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
 	if mc.Tool > 0 {
 		inner[49] = mc.Tool
 	}
+	// 带 49=40 时 inner[45] 临时对话不生效（2026-11-30 Ultra 号：49=40 成功 16 次，会话列表多出 16 条；
+	// 不带 49 的成功请求一条没留），自动删会话不能再以「临时对话开着」为由跳过。
+	tempChatHolds := tempChat && inner[49] != 40
 	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9，[[17]]=9:16（抓包）。
 	if mc.Tool == toolVideo {
 		aspect := 16
@@ -822,7 +926,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	body := buildBody(xsrfToken)
 
 	// 抓包里 header 下标 16 和 inner[59] 是两个不同的 uuid，各生成各的。
-	modelHeader := buildModelHeader(mc.HexID, mc.Mode, mc.thinkWire(), uuid.NewString())
+	modelHeader := buildModelHeader(mc.HexID, mode, mc.thinkWire(), uuid.NewString())
 	sessionHeader := fmt.Sprintf(`["%s",1]`, reqUUID)
 
 	geminiHeaders := buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
@@ -875,7 +979,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	useWC := rtCfg().WebChannel
 	wcReq := wcRequest{
 		Inner: wcInnerWithoutPrompt(inner), Prompt: prompt,
-		HexID: mc.HexID, Mode: mc.Mode, Think: mc.thinkWire(),
+		HexID: mc.HexID, Mode: mode, Think: mc.thinkWire(),
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
 	hasVisible := func(line string) bool {
@@ -1042,7 +1146,8 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		}
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。
-		if mc.Tool == toolImage || mc.Tool == toolMusic || mc.Tool == toolVideo {
+		// 生图被拒时没有图可取，跳过取回（否则白轮询 hNvQHb 十几秒），由 mediaReply 返回正文。
+		if (mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
 			mime := "image/png"
 			switch mc.Tool {
 			case toolMusic:
@@ -1073,7 +1178,10 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		//
 		// 临时对话（#34）生效时跳过：那条压根没进会话列表，删它是多发一次 RPC 删空气。
 		// 这正是临时对话比 create-then-delete 省的那一次出站请求。
-		if rtCfg().AutoDeleteConversation && !temporaryChatEligible() && cookieStr != "" && xsrfToken != "" {
+		//
+		// 开了临时对话却被 49=40 废掉、或因视频/音乐没发临时对话时也删：用户要的是「不留会话」，
+		// 没开 auto_delete 也照删。这里在取回产物之后，删了不影响下载。
+		if (rtCfg().AutoDeleteConversation || temporaryChatEligible()) && !tempChatHolds && cookieStr != "" && xsrfToken != "" {
 			if cid := extractConversationID(string(raw)); cid != "" {
 				go deleteConversation(cid, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 			}
@@ -1687,7 +1795,31 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
 var codeMarkerRe = regexp.MustCompile("```(python|javascript|text)\\?code_(?:reference|stdout)&code_event_index=\\d+")
 
 func cleanGeminiText(text string) string {
-	return strings.TrimSpace(codeArtifactRe.ReplaceAllString(text, ""))
+	return strings.TrimSpace(stripCiteMarkers(codeArtifactRe.ReplaceAllString(text, "")))
+}
+
+// citeMarkerAnyRe 是 citeMarkerRe 去掉行首锚点的版本，在正文里逐处删。
+var citeMarkerAnyRe = regexp.MustCompile(`\[cite(?:_start|_end|:[^\]\n]*)\]`)
+
+// stripCiteMarkers 删掉正文里的引用标记 [cite_start] / [cite_end] / [cite: N]（#125）。
+// 网页端把它们渲染成来源角标或直接隐藏；读附件、读图的回答里常带，原样转发客户端看到的
+// 是裸标记。代码围栏里的不动（那是模型写的代码内容）。
+func stripCiteMarkers(text string) string {
+	if !strings.Contains(text, "[cite") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	inFence := false
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "```") {
+			inFence = !inFence
+			continue
+		}
+		if !inFence {
+			lines[i] = citeMarkerAnyRe.ReplaceAllString(l, "")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func truncate(s string, n int) string {

@@ -109,8 +109,29 @@ func hashStr(s string) string {
 
 var rcidRe = regexp.MustCompile(`"(rc_[A-Za-z0-9_-]{6,})"`)
 
+// candidateID 取帧里的回复候选 id：inner[4][0][0]（rc_xxx）。
+func candidateID(f []interface{}) string {
+	if len(f) <= 4 {
+		return ""
+	}
+	cands, ok := f[4].([]interface{})
+	if !ok || len(cands) == 0 {
+		return ""
+	}
+	first, ok := cands[0].([]interface{})
+	if !ok || len(first) == 0 {
+		return ""
+	}
+	if s, ok := first[0].(string); ok && strings.HasPrefix(s, "rc_") {
+		return s
+	}
+	return ""
+}
+
 // parseConvIDs 从 StreamGenerate 响应里取续接要用的四样：cid=[1][0]、rid=[1][1]、
-// tok26=帧[26]、rcid=正文里的 rc_xxx（登录态续接第 3 位要用它，匿名为空）。
+// tok26=帧[26]、rcid=帧[4][0][0] 的 rc_xxx（登录态续接第 3 位要用它，匿名为空）。
+// rcid 要从解开的内层 JSON 里取：外层原始串里引号是转义的（\"rc_xxx\"），
+// 正则 "(rc_…)" 匹配不上，正则只留作兜底。
 func parseConvIDs(raw string) (cid, rid, rcid, tok26 string) {
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -149,10 +170,15 @@ func parseConvIDs(raw string) (cid, rid, rcid, tok26 string) {
 					tok26 = s
 				}
 			}
+			if s := candidateID(f); s != "" {
+				rcid = s
+			}
 		}
 	}
-	if m := rcidRe.FindStringSubmatch(raw); m != nil {
-		rcid = m[1]
+	if rcid == "" {
+		if m := rcidRe.FindStringSubmatch(raw); m != nil {
+			rcid = m[1]
+		}
 	}
 	return
 }
@@ -316,7 +342,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	inner[59] = reqUUID
 	inner[61] = []interface{}{}
 	inner[68] = 1
-	inner[79] = mc.Mode
+	mode := mc.wireMode(conv.isLogin) // 匿名续接也带 /app 拿的 session cookie，不能拿 cookie 非空判登录
+	inner[79] = mode
 	tw := mc.thinkWire()
 	inner[80] = tw
 	inner[91] = 0
@@ -324,6 +351,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
+	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
+		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
 
 	innerJSON, _ := json.Marshal(inner)
 	outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
@@ -340,7 +369,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 
 	geminiHeaders := buildGeminiHeaders(conv.cookie, conv.sapisid, mc.HexID)
 	setAuthUserHeaders(geminiHeaders, conv.authuser)
-	geminiHeaders["x-goog-ext-525001261-jspb"] = buildModelHeader(mc.HexID, mc.Mode, mc.thinkWire(), uuid.NewString())
+	geminiHeaders["x-goog-ext-525001261-jspb"] = buildModelHeader(mc.HexID, mode, mc.thinkWire(), uuid.NewString())
 	geminiHeaders["x-goog-ext-525005358-jspb"] = fmt.Sprintf(`["%s",1]`, reqUUID)
 
 	reqid := time.Now().UnixNano() % 1000000
@@ -555,12 +584,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	text := extractResponseText(res.Raw)
 	var toolCalls []ToolCall
+	var dropped string
 	if len(tools) > 0 {
-		text, toolCalls = parseToolCalls(text)
+		text, toolCalls, dropped = parseToolCallsDiag(text)
 	}
 	// 文本模型被上游切去生图 / 音乐（#105）：产物附在正文后面，续接历史也按这份正文记。
 	if len(res.Artifacts) > 0 {
 		text = appendArtifactMarkdown(text, res.Artifacts)
+	}
+	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))

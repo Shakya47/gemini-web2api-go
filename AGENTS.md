@@ -75,12 +75,11 @@ Because this service interacts with Google via an authenticated personal web ses
 * **Rolling Per-IP Limits**: Without proxies, the direct IP slot is capped at **30 requests/hour (`per_ip_rph: 30`)** and **15 requests/minute (`per_ip_rpm: 15`)**. Adding extra cookies on the same IP shares this same IP cap.
 * **Batching / Budget Rule**: Avoid firing dozens of small back-to-back calls (e.g. with `gemini-4-hydrogen`); batch related checks where possible. If you hit `direct IP slot full: rph limit reached`, **do NOT retry every 20s** — back off for **5–10 minutes** for older requests to age out of the 60-minute rolling window (or ask the operator to raise `per_ip_rph` / add proxies).
 
-### 3.4 Context Preservation via Automatic Text Attachment (>20,000 bytes)
-* **No Lossy Compaction Needed**: Prompts up to **160,000 bytes (~40,000 tokens)** can be sent with full details intact (complete diffs, multiple files, complete test logs).
-* **Automatic Server-Side Conversion**:
-  * Prompts $\le 20,000$ bytes (~5,000 tokens) are transmitted inline as standard JSON text.
-  * Prompts $> 20,000$ bytes are automatically uploaded by the bridge to Google push storage as `message.txt` and attached to the query with a short instruction pointer. This completely circumvents Google's upstream inline RPC body limit (~130 KB silent truncation) and naturalizes the interaction (mimicking human file uploads).
-* **Hard Ingestion Ceiling**: Gemini Web's document ingestion pipeline can read up to **~160,000 bytes (~40,000 tokens)** across attachments. Prompts exceeding 160,000 bytes are rejected with `HTTP 400 context_length_exceeded`.
+### 3.4 Context Preservation & Tier-Aware Limits (v4.37.0+)
+* **No Lossy Compaction Needed**: Context limits are enforced per account tier using `o200k` tokenization:
+  * **Paid accounts (Ultra tested)**: Prompts up to `max_prompt_bytes` (default capped at 700,000 bytes inline) are sent inline; larger prompts are automatically uploaded as `message.txt` and attached, up to **~900,000 tokens**.
+  * **Free / anonymous accounts**: Sent inline only (no `message.txt` conversion, which would silently truncate the tail). Total limit is **~90,000 `o200k` tokens**.
+* **Ceiling**: Prompts exceeding the tier limit (or rejected directly by upstream as too large) return `HTTP 400 context_length_exceeded`.
 
 ---
 
@@ -92,7 +91,7 @@ Because this service interacts with Google via an authenticated personal web ses
 | **`429`** | `insufficient_quota` (`model_downgraded`) | Google capacity-shedding downgraded the requested model (e.g. `4 Carbon` -> `4 Hydrogen`) even when quota remains. | Wait and retry, or switch to `gemini-4-neon-thinking-medium` / `gemini-4-hydrogen`. |
 | **`502` / `429`** | `direct IP slot full: rph limit reached` | Direct IP hit the rolling 60-minute cap (`per_ip_rph: 30`). Not a cookie error. | **Stop retrying every 20s.** Wait **5–10 minutes** for older requests to roll off the 1-hour window, or ask the operator to raise `per_ip_rph` / add proxies. |
 | **`502`** | `upstream_error` | Upstream timed out (>600s), returned `inner[31]`, or cookie expired / CAPTCHA triggered. | Check `/admin/api/logs` first. If `request canceled` on `gemini-4-neon`, switch to `gemini-4-neon-thinking-medium` or `gemini-4-hydrogen`. Only ask operator for a fresh Firefox cookie if logs report expired/invalid session (`SNlM0e` / `401` / `403`). |
-| **`400`** | `context_length_exceeded` | Prompt exceeded maximum readable context length (160,000 bytes / ~40,000 tokens). | Reduce input to under 160,000 bytes and retry. |
+| **`400`** | `context_length_exceeded` | Prompt exceeded tier context limit (~90K `o200k` tokens on free/anon; ~900K tokens via attachment on paid). | Reduce input size or use a paid account for large contexts. |
 
 ### 4.1 Autonomous Telemetry & Log Inspection via REST
 Autonomous agents and diagnostic scripts can query live bridge runtime logs directly via HTTP:

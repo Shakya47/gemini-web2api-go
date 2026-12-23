@@ -98,13 +98,22 @@ func responsesToMessages(req map[string]interface{}) []map[string]interface{} {
 			if name == "" && id != "" {
 				name = callNames[id]
 			}
-			content := contentToString(item["output"])
-			if content == "" && item["output"] != nil {
-				if _, text := item["output"].(string); !text {
-					if encoded, err := json.Marshal(item["output"]); err == nil {
-						content = string(encoded)
+			// 工具返回的图（output 是 [input_text, input_image…] 数组）跟用户消息里的一样
+			// 保留原数组给 collectImages 上传，文字照旧由 contentToString 取。
+			// 没附件才走下面的字符串化：带图时 JSON 兜底会把 base64 整串写进 prompt。
+			var content interface{}
+			if parts := attachmentParts(item["output"]); parts != nil {
+				content = parts
+			} else {
+				text := contentToString(item["output"])
+				if text == "" && item["output"] != nil {
+					if _, isText := item["output"].(string); !isText {
+						if encoded, err := json.Marshal(item["output"]); err == nil {
+							text = string(encoded)
+						}
 					}
 				}
+				content = text
 			}
 			messages = append(messages, map[string]interface{}{
 				"role": "tool", "tool_call_id": id, "name": name, "content": content,
@@ -143,15 +152,8 @@ func responsesToMessages(req map[string]interface{}) []map[string]interface{} {
 		}
 		content := interface{}(contentToString(item["content"]))
 		// 有附件时保留原数组给 collectImages；纯文本照旧压成字符串。
-		if parts, ok := item["content"].([]interface{}); ok {
-			for _, rawPart := range parts {
-				if part, ok := rawPart.(map[string]interface{}); ok {
-					switch getStr(part, "type") {
-					case "input_file", "file", "input_audio", "input_image", "image_url", "input_video", "video_url":
-						content = parts
-					}
-				}
-			}
+		if parts := attachmentParts(item["content"]); parts != nil {
+			content = parts
 		}
 		messages = append(messages, map[string]interface{}{"role": role, "content": content})
 	}
@@ -163,4 +165,21 @@ func responsesCallID(item map[string]interface{}) string {
 		return id
 	}
 	return getStr(item, "id")
+}
+
+// attachmentParts 在内容数组里有附件（图片、视频、音频、文件）时原样返回数组，否则返回 nil。
+func attachmentParts(content interface{}) []interface{} {
+	parts, ok := content.([]interface{})
+	if !ok {
+		return nil
+	}
+	for _, rawPart := range parts {
+		if part, ok := rawPart.(map[string]interface{}); ok {
+			switch getStr(part, "type") {
+			case "input_file", "file", "input_audio", "input_image", "image_url", "input_video", "video_url":
+				return parts
+			}
+		}
+	}
+	return nil
 }

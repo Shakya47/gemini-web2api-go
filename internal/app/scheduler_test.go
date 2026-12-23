@@ -53,7 +53,23 @@ func TestScheduler_EnqueueAndRelease(t *testing.T) {
 	}
 }
 
+func setTestSchedulerRuntime(t *testing.T) {
+	t.Helper()
+	rtMu.Lock()
+	old := rtVal
+	rtVal.QueueEnabled = true
+	rtVal.QueueMaxDepth = 20
+	rtVal.PacingDelaySec = 1
+	rtMu.Unlock()
+	t.Cleanup(func() {
+		rtMu.Lock()
+		rtVal = old
+		rtMu.Unlock()
+	})
+}
+
 func TestScheduler_CancellationPurgesQueue(t *testing.T) {
+	setTestSchedulerRuntime(t)
 	sched := &Scheduler{
 		slotState: SlotBusy, // Busy so new requests must wait in queue
 		queue:     make([]*queuedItem, 0),
@@ -95,6 +111,7 @@ func syncNewCond(l sync.Locker) *sync.Cond {
 }
 
 func TestScheduler_SequentialQueueWithPacing(t *testing.T) {
+	setTestSchedulerRuntime(t)
 	sched := &Scheduler{
 		slotState: SlotIdle,
 		queue:     make([]*queuedItem, 0),
@@ -202,6 +219,7 @@ func TestScheduler_ConfigurableOptions(t *testing.T) {
 }
 
 func TestScheduler_PriorityOrdering(t *testing.T) {
+	setTestSchedulerRuntime(t)
 	sched := &Scheduler{
 		slotState: SlotIdle,
 		queue:     make([]*queuedItem, 0),

@@ -84,6 +84,7 @@
   - 失败立即给出原因：`video_quota_exhausted`（所有账号的视频额度都用完了，见下）、`video_refused: <Gemini 的回复>`（Gemini 用文字回答而不是生成视频）
   - 视频额度换号：某个账号视频额度用完后，新视频会跳过它直到额度重置；任务落到这样的账号时会在同一个任务里换下一个账号。所有账号都在冷却时，`POST /v1/videos` 直接回 `429`（`code: video_quota_exhausted`，带 `Retry-After`），进行中的任务以 `retry_after=N`（距最早重置的秒数）失败
   - `GET /admin/api/video-quota`（管理接口）：每个账号滚动 5 小时窗口内的视频用量、状态和重置时间，读取各账号自己的 Gemini 历史（只读；拒绝消息里带 Google 的重置时间时用它，否则按首个视频 + 5 小时估算）。每次刷新每个号约 2 + N 次上游请求（N = 近几小时有更新的会话数，没变的走缓存），走代理池、计入单 IP 预算，别频繁轮询。开着 `temporary_chat` 或 `auto_delete_conversation` 时本服务生成的视频不在历史里，计数会偏少（响应里有 `history_incomplete` 提示）
+  - `GET /admin/api/quota`（管理接口）：每个启用账号在网页用量页（gemini.google.com/usage）上看到的真实额度，数据来自 Google 自己（rpc `jSf9Qc`）。`window` 为 `5h` / `weekly` 时带剩余、满额、已用比例 / 百分比和重置时间；`overage_credits` 是额度用完后可用的 AI 积分（只给余额），没见过的类型标 `unknown`，这两种只给余额和原始数组 `raw`。Workspace 号 Google 不报用量，`tier` 为 `-1` 并带 `error`。每次调用实时查询、不缓存，每个号 1 次上游请求，走代理池、计入单 IP 预算；单个号查失败只在那一项带 `error`
 - 真流式：上游每出一帧就转发增量，`/v1/chat/completions`、`/v1/responses`、带 `tools` 的请求都是（工具调用块收完整再发）
 - Bearer token / `x-api-key` / `x-goog-api-key` 鉴权，key 可在面板轮换
 - `usage` 用 tiktoken 算，`reasoning_tokens` 单列不计入 `completion_tokens`
@@ -176,7 +177,7 @@ gemini-web2api-go v4.33.0
   Cookie:      none (anonymous)
   Proxy:       none (direct)
   Impersonate: chrome_146
-  Tokenizer:   tiktoken cl100k_base
+  Tokenizer:   tiktoken o200k_base
   Per-IP 限流: 并发=5 / RPM=30 / RPH=80
   Retry:       3x / 2s
 ```
@@ -244,7 +245,7 @@ docker 里就写 `http://host.docker.internal:8083` 或容器名），密钥填 
 
 Chat Completions 支持 `file`，Responses 支持 `input_file`。文档（如 PDF、Word、Excel、PowerPoint）、文本/代码、压缩包及音频均保留原始字节和文件名，通过 Gemini 上传接口发送；不提取、转码或拼入正文。网关不再按文件扩展名拒绝输入，具体格式能否分析由 Gemini 决定。需要登录账号。支持原始 base64 或 base64 data URL；可选 `mime_type`，未声明时按文件名及内容推断。`file_id` / `file_url` 尚不支持。
 
-本地 JSON 输入限制：每个请求最多 10 个附件（图片、视频、文件和音频合计，跨消息计算），解码后的附件合计最多 50 MiB，单个 `file` 最多 50 MiB。原有 `image_url` / `video_url` 分别沿用单张 12 MiB / 单个视频 50 MiB 上限；这些是网关限制，Gemini 的账号、格式及上下文限制仍适用。Chat 也支持 `input_audio: {format: "wav" | "mp3", data: "<base64>"}`。
+本地 JSON 输入限制：每个请求最多 10 个附件（图片、视频、文件和音频合计，跨消息计算），解码后的附件合计最多 50 MiB，单个 `file` 最多 50 MiB。最新一条消息里的附件超限会报错；历史消息里的附件（每轮都跟着重传）凑起来超限时，从新往旧保留，最早的丢掉，不报错。原有 `image_url` / `video_url` 分别沿用单张 12 MiB / 单个视频 50 MiB 上限；这些是网关限制，Gemini 的账号、格式及上下文限制仍适用。Chat 也支持 `input_audio: {format: "wav" | "mp3", data: "<base64>"}`。
 
 Gemini 格式接口的 `inlineData` 支持通用文件 MIME 类型，可选 `displayName` 保留文件名，缺省时按 MIME 生成文件名。非图片/视频的远程 `fileData` 请改传 `inlineData`；本项目没有实现 Google Files API。
 
@@ -384,6 +385,7 @@ Claude Code / Cursor 这类 MCP 客户端直接调用。
 | `gemini-4-argon-thinking` | Carbon 开扩展思考。**目前拿到的是普通档**：让 Carbon 不卡住的那个请求参数会关掉思考档，两者暂时不能兼得。**要付费/Ultra 号 cookie** |
 | `gemini-4-argon-thinking-medium` | Carbon 的中等思考档（上游 Medium，不带 `reasoning_content`），**要付费/Ultra 号 cookie**（请求里同样带着上一条说的参数，中档还生不生效没验证）|
 | `gemini-image` | 生图（Nano Banana），产物 base64，**要配 cookie** |
+| `gemini-gif` | 动图（GIF，640×360，异步约 30-60 秒），产物 base64，**要配 cookie**（只在付费号上测过）|
 | `gemini-music` | 音乐（Lyria，约 30 秒），产物 base64，**要配 cookie** |
 | `gemini-canvas` | 画布，生成交互 HTML 文档（内联返回 ```html 块），**要配 cookie** |
 | `gemini-video` | 生视频（异步，几十秒~几分钟），产物 base64 MP4，**要 Pro/付费号**；免费号被上游内容政策拒 |
@@ -402,6 +404,20 @@ Hydrogen 仅提供网页端普通档和扩展/High 档，不提供官方 API 的
 不是额外的模型。服务端回报的名字会带 `High`（如 `4 Hydrogen High`，上游早期叫 `Extended`），
 思考链明显变长。
 **只在登录态生效**：匿名请求带上这个开关会被服务端静默忽略，所以没 cookie 时不暴露。
+
+**也可以不换模型名，用客户端自带的思考强度参数切**：`/v1/chat/completions` 的 `reasoning_effort`、`/v1/responses` 的
+`reasoning.effort`、Gemini 原生接口的 `generationConfig.thinkingConfig.thinkingLevel` / `thinkingBudget`。
+
+| 参数值 | 效果 |
+|---|---|
+| `none` / `minimal` / `low`，`thinkingBudget: 0` | 用普通版（请求的是 `-thinking` 名也切回普通版） |
+| `high` / `xhigh`，`thinkingBudget` 为正数 | 用 `-thinking` 版 |
+| `medium`、没传、`thinkingBudget: -1` | 不改，按模型名 |
+
+`medium` 不映射到上游的中档：它是 OpenAI 的默认值，有的客户端什么都没选也会发；中档在 Hydrogen 上也还没验证。
+没有 `-thinking` 版的模型（如 `gemini-4-carbon`、媒体模型）和匿名请求会忽略这些参数。返回的 `model` 仍是请求里写的名字。
+Neon / Carbon 传 `high` 目前跟用 `-thinking` 名一样，拿到的是普通档（原因见下文「能用 Gemini 4 Carbon（原 4 Argon）吗？」）。
+Codex CLI 对这类模型名默认不带 effort，只有在配置里设了 `model_reasoning_effort` 才会带上。
 
 旧的 `gemini-3.5-flash`、`gemini-3.5-flash-thinking`、
 `gemini-3.5-flash-thinking-lite`、`gemini-auto`、`gemini-flash-lite` **已移除**
@@ -444,7 +460,7 @@ I've successfully defined..."
 要登录的模型匿名时被静默降级成 3.5 Flash-Lite，所以干脆不暴露。
 
 挂上 cookie 额外解锁：**4 Hydrogen**、**扩展思考版（`-thinking`）**、**读图 / 读视频**、
-**更长的上下文**（超长对话自动转成文本附件发，见下文），以及 **生图（`gemini-image`）**、
+**更长的上下文**（超长对话自动转成文本附件发，见下文），以及 **生图（`gemini-image`）**、**动图（`gemini-gif`）**、
 **音乐（`gemini-music`）**、**画布（`gemini-canvas`）**、**生视频（`gemini-video`，要 Pro 号）**。
 
 深度研究仍**未实现**（多步异步流程）。管理面板的「实际模型」列会把服务端实际用了哪个
@@ -474,16 +490,35 @@ curl http://127.0.0.1:8083/v1/chat/completions \
 约 3-4.5MB）；**普通号**拿不到放大，但拿到的是没被重新压缩的原始文件（尺寸不变，约 0.8MB，
 默认那张约 0.2MB）。每张图多一次请求，返回体积大几倍。取不到就退回默认那张，不会重新生成。
 
-**多轮上下文默认是把 `messages` 拼成单个 prompt 发的**（打开「设置」里的服务端多轮续接
-`multi_turn` 后，认出是续接就只发新增消息、历史留在服务端，见[配置](#配置)）。拼接的代价是每轮重发全部历史，于是撞上
-单次输入的长度墙：**约 13 万 UTF-8 字节**，超了上游**从尾部静默截断且不报错**——而最新
-消息拼在末尾，被吃掉的正是你刚问的那句，表现像"模型突然变笨"。
+**动图**：`gemini-gif` 出 GIF（640×360，几十帧，1-5MB），用法跟 `gemini-image` 一样，user 消息里写要画什么；
+消息里带一张图，就是让这张图动起来。返回的是 `![image](data:image/gif;base64,…)`。上游是异步生成的，一次要
+30-60 秒。只在付费号上测过，免费号能不能出没验证。`gemini-image` 的提示词里写了
+「GIF / 动图」时，上游也会改出动图，同样能取回；但开着临时对话（`temporary_chat`）时取不回，会直接报错，要动图请用
+`gemini-gif`。
 
-挂 cookie 时超长对话会自动转成 `message.txt` 附件发上去，绕开请求体那堵墙；**但附件
-另有一堵墙**：模型能看到的内容合计约 **16 万字节**，超出部分传上去了也读不到（实测总量
-固定、只挪暗号偏移：157,833 处读得到、163,371 处读不到；切成多份附件不涨额度）。
-所以挂 cookie 把可用长度从 13 万提到约 16 万，**真正的长对话仍需客户端自己压缩**。
-没挂 cookie 时直接返回 400 `context_length_exceeded`，不静默丢数据。
+**上游出错时换模型出图**：Google 那边出故障时，`gemini-image` 会成批回「I encountered an error doing what you asked…」
+这类出错话术（上游回报的模型还是 4 Hydrogen，没走到生图那一步），重试也救不回来。在「设置」里填上
+**生图出错时改用**（`image_fallback_models`，逗号分隔，如 `gemini-4-carbon,gemini-4-neon`）后，遇到这种情况会按顺序
+改用这些文本模型、在提示词前加 `Generate an image: ` 再发一次，由上游自己切到 Nano Banana 出图，返回格式跟
+`gemini-image` 一样（多一段 `reasoning_content`）。只在付费号上换，并固定用刚才出错的那个号（免费号请求 Carbon / Neon
+实际给的是 Hydrogen）；拒答、动图、已经开始往客户端输出的请求都不换；换过去回了文字却没出图，也算失败、接着换下一个。
+每换一次多等约一分钟，多扣一条该模型的额度。默认留空（不换）。依据是 #134 提报人的实测（故障时段请求 Carbon 直接要图，
+10/10 出图）。真实的上游出错没法按需造出来；换模型这一步在 Ultra 号上实测过：纯文字、带参考图各一次，都出了图
+（45 / 65 秒），带参考图时是按原图改的。
+
+**多轮上下文默认是把 `messages` 拼成单个 prompt 发的**（打开「设置」里的服务端多轮续接
+`multi_turn` 后，认出是续接就只发新增消息、历史留在服务端，见[配置](#配置)）。拼接的代价是每轮重发全部历史，
+而模型能看多长取决于账号（2026-12 实测）：
+
+| 账号 | 模型能看到多少 | 我们怎么发 |
+|---|---|---|
+| 匿名、免费号 | 约 11 万 token，正文和附件共用 | 一律放正文；超过约 9 万 token 返回 400 `context_length_exceeded` |
+| 付费号（只测过 Ultra） | 附件约 100 万 token | 正文超过「Prompt 字节上限」转成 `message.txt` 附件；超过约 90 万 token 返回 400 |
+
+超了上游**不报错**：免费号从尾部静默截断——而最新消息拼在末尾，被吃掉的正是你刚问的那句，表现像"模型突然变笨"；
+付费号单条正文超过约 77 万字节时整段被丢，只回一句问候。所以我们在发出之前判，超了就报 400，让客户端自己压缩上下文。
+免费号转附件没用（附件跟正文共用额度，转了反而把最新内容放到最先被截掉的末尾），所以只有付费号转附件。
+cookie 池里免费号和付费号混着放时，长对话挑到免费号会换付费号。token 用 o200k 分词器数，跟 Gemini 的数法差约 10%，上限留了余量。
 
 ## 配置
 
@@ -497,11 +532,12 @@ curl http://127.0.0.1:8083/v1/chat/completions \
 |---|---|
 | 默认模型 | 客户端没传 `model` 时用哪个 |
 | 每 slot 并发 / RPM / RPH | 限流额度，0 = 不限 |
-| Prompt 字节上限 | 超了：挂 cookie 时转成文本附件发（可用长度到约 16 万字节），没挂时返回 400 `context_length_exceeded`。都不静默截断。按 UTF-8 字节算（上游的墙跟 token 无关），默认 128000。0 = 不限 |
+| Prompt 字节上限 | 只管付费号：正文超过它就转成文本附件发（模型能读到约 100 万 token），默认 128000。0 或超过 70 万都按 70 万算——付费号单条正文过了约 77 万字节会被上游整段丢掉。匿名和免费号不看这一项，一律按约 9 万 token 判（附件跟正文共用额度，转了没用）。超限都返回 400 `context_length_exceeded`，不静默截断 |
 | 多轮（`multi_turn`） | 默认关。客户端每轮重发完整历史；匹配同一模型、工具配置和请求作用域内最长的已知历史前缀后，复用 Gemini 会话，只发送全部新增的用户消息或工具结果。支持普通聊天、function calling 和一批多条工具结果；图片输入和媒体模型不走续接。状态只保存在进程内，空闲 90 分钟或重启后需重建。不会扩大模型上下文窗口，也不提供 Google 模型缓存命中统计。 |
-| 自动删会话（`auto_delete_conversation`） | 默认关。开启后每次出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录账号里堆一堆。只登录态生效，异步 best-effort、删失败不影响响应。 |
+| 自动删会话（`auto_delete_conversation`） | 默认关。开启后每次出完结果自动删掉 gemini.google.com 上留下的这条会话，免得登录账号里堆一堆。开着「服务端多轮续接」时，多轮会话要留着才能续接，改成等它不再续接（空闲 90 分钟过期、续接失败、会话太多被淘汰）再删；服务重启前留下的多轮会话删不到。只登录态生效，异步 best-effort、删失败不影响响应。 |
 | 临时对话（`temporary_chat`） | 默认关。开启后走 Gemini 网页端原生「临时对话」：会话压根不进账号的会话列表、不用于模型训练，比「自动删会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时自动不生效（临时对话不留列表，多轮要靠服务端留会话）。视频和音乐例外：临时对话的会话查不到历史，而它们的产物只能从历史里取，所以这两种照常建会话，取回产物后自动删掉。 |
 | 生图下载原图/放大（`image_upscale`） | 默认关。开启后照网页「下载」按钮取生成的图：Ultra 号放大到宽高各 2 倍，普通号拿到未重新压缩的原始文件。每张图多一次请求；取不到就退回默认那张。见上文「生图 / 音乐」。 |
+| 生图出错时改用（`image_fallback_models`） | 默认空（不换）。`gemini-image` 回出错话术、重试也失败时，按顺序改用这些文本模型出图，逗号分隔，如 `gemini-4-carbon,gemini-4-neon`。只在付费号上、用同一个号换；拒答和动图不换。见上文「生图 / 音乐」。 |
 | 匿名优先（`anon_first`） | 默认关。开启后不需要登录态能力的请求（纯文本、非思考、无工具、不带图）走匿名、不占用 cookie 账号，省账号额度；用到 4 Hydrogen / 4 Neon / 4 Carbon / 扩展思考 / 生图 / 传文件这些才挑号。关掉则只要池里有号就一律用号。 |
 | 严格模型校验（`strict_model`） | 默认关。账号某一档额度用完时，上游不报错，而是静默换成更弱的模型照样回 200。开启后，服务端自报的模型跟请求的不一致就不把降级回答当成功：换下一个号重试，全池都被降级就回 `429 insufficient_quota`（`code: model_downgraded`，带 `Retry-After`）。流式在吐出第一个字之前就判断，不会先吐一半再报错。媒体模型（生图/音乐/视频/画布）不参与判断。 |
 | 降级冷却（`strict_model_cooldown_min`） | 配合严格模型校验：被降级的号在这个模型上歇多久再用，默认 300 分钟（网页端用量按 5 小时窗口算）。降级时会顺带查一次账号用量，5 小时或每周额度确实用完的，改成冷却到额度重置时间。0 = 不记，每次请求都重新试。 |
@@ -572,7 +608,7 @@ Cookie 池（按 URL、cookie 内容去重），之后一律从面板管理。�
 ## Cookie（可选）
 
 挂 Google 账号 cookie 后请求走登录态，多出来的能力是 **4 Hydrogen + 思考链**
-（见上文「思考链」一节）、**读图 / 读视频**、**生图（`gemini-image`）/ 音乐（`gemini-music`）
+（见上文「思考链」一节）、**读图 / 读视频**、**生图（`gemini-image`）/ 动图（`gemini-gif`）/ 音乐（`gemini-music`）
 / 画布（`gemini-canvas`）/ 生视频（`gemini-video`，要 Pro 号）**。免费账号实测
 请求 Flash 路由回报的就是 `4 Hydrogen`。
 
@@ -619,6 +655,12 @@ JSON 形式 `{"cookie": "SID=...; ...", "sapisid": "..."}` 也吃。带 `SAPISID
 过期后 Gemini 不报错，只是把你当匿名用户。要确认有效性点列表里的「检测」按钮，它区分
 "登录态有效"和"过期/无效"，不用发一次真实对话去试。
 
+号多的时候用标题栏的「一键检测」：每个号（含停用的）抓一次页面，几个号同时查，同一出口的并发仍受单 IP
+上限约束，不发对话、不耗额度。结果分三种：有效、失效、检测不了（断网、出口被拦，说明不了号的死活）。
+「删除已失效」只删两种号：被自动停用的，和检测判为失效、之后没成功过的；删除前会列出来让你确认。
+手动停用的号、检测不了的号不会被删。对应管理接口 `POST /admin/api/cookies/check-all`、
+`GET` / `POST /admin/api/cookies/dead`。
+
 **cookie 会自动续期，不用你操心**。两件事一起做：
 
 - 上游几乎每个响应都会刷新 `SIDCC` / `__Secure-1PSIDCC` / `__Secure-3PSIDCC`，我们收下并写回账号。
@@ -635,6 +677,7 @@ JSON 形式 `{"cookie": "SID=...; ...", "sapisid": "..."}` 也吃。带 `SAPISID
 从几十个不同 IP 发出请求，这在 Google 眼里是账号共享的典型特征。账号首次用到哪个出口就
 绑定下来，出口不可用了才换。默认「不可用」包括满了（并发 / RPM / RPH）和熔断冷却，这时会换出口并改绑；
 打开 `strict_proxy_binding`（设置里「账号严格绑定出口」）后只换号不换出口，号都出不去就返回 429。
+严格绑定下，用某个号时它的出口连不上，也会换下一个号，新号走它自己绑定的出口。
 绑定也可以在 Cookie 池「编辑」里手动指定。
 
 **浏览器里登了多个 Google 号？填「账号序号」。** 同一个浏览器里的多个号共用一份 cookie，
@@ -699,7 +742,7 @@ JSON 形式 `{"cookie": "SID=...; ...", "sapisid": "..."}` 也吃。带 `SAPISID
 
 **自动调度规则**：
 - 配了代理后，**不会再退回直连**（避免代理满了把主机 IP 也打爆；要可用性优先可打开 `fallback_direct`）
-- 连续失败 5 次自动熔断，冷却 `proxy_cooldown_min`（默认 120 分钟）后自动放回，管理面板也可手动重置
+- 连续失败 5 次自动熔断（登录号取页面 token 时出口连不上、被跳到 /sorry 也算），冷却 `proxy_cooldown_min`（默认 120 分钟）后自动放回，管理面板也可手动重置
 - 全部代理满 → 返回 HTTP 429（不消耗 Google 配额，等空位再重试）
 - 全部代理被停用或在熔断冷却中 → 返回 HTTP 502 `proxy_unavailable`（这时不是限流，等冷却或检查代理）
 
@@ -728,7 +771,7 @@ Chrome 指纹得有别的理由（比如担心长期账号画像），不能指�
 
 - **Prompt 和 response 内容永不入库**——只存元数据：模型、代理 ID、延迟、token 数、状态码、错误类型
 - 历史 `prompt_preview` / `response_preview` 列从老版本迁移时自动 DROP
-- Token 数用 [tiktoken-go](https://github.com/pkoukk/tiktoken-go) cl100k_base BPE 分词器精确计算（中英文都准），不是 `len/4` 估算
+- Token 数用 [tiktoken-go](https://github.com/pkoukk/tiktoken-go) o200k_base BPE 分词器计算，不是 `len/4` 估算（Gemini 的分词器没公开，跟它差约 10%）。词表编在程序里，启动不联网下载，离线部署也能用
 - Gemini 网页端不返回真 token 数（实测响应里没有任何 token/usage 字段，只能本地估算）
 - **检查更新由浏览器发起，服务端不联网查版本**：打开面板时浏览器请求 `api.github.com` 的 latest release（结果缓存 6 小时），所以配了代理池的部署不会因为查更新从本机 IP 出网。不想要可以在「关于」页关掉自动检查
 
@@ -745,7 +788,7 @@ Chrome 指纹得有别的理由（比如担心长期账号画像），不能指�
 | Function calling | ⚠️ | Prompt 级实现（让模型输出 ` ```tool_call``` ` 块，按 JSON 解析出完整调用），不是真协议层。**查私有数据/内部系统类可靠**，但 Gemini 自己能做的（如查天气）会被它直接回答，有副作用的动作（如发邮件）会被拒绝。**agentic 客户端（Codex 等）已可用**：4.11.0 前它们几十 KB 的系统提示会把工具指令冲没导致「已读乱回」，现已修复；4.12.0 起工具结果压成清爽成功/失败信号，弱模型不再因「命令无输出」误判失败而反复重试（实测同一任务从 26 轮循环降到 2-4 轮收尾）|
 | `tool_choice` | ⚠️ | `none` 完全不注入工具定义；`required` 和指定函数会加强制措辞、并把其余工具从 prompt 裁掉。但 prompt 级实现**无法真正强制**——实测模型自己答得上来的问题（天气、2+2）即使 `required` 也照样直接作答 |
 | `stream_options.include_usage` | ✅ | 在 `finish_reason` 之后补一个 `choices` 为空的 usage chunk |
-| `usage` token 数 | ✅ | tiktoken cl100k_base，与管理面板 requests 表同口径 |
+| `usage` token 数 | ✅ | tiktoken o200k_base，与管理面板 requests 表同口径 |
 | `n` > 1 | ❌ | 返回 400。上游只给一个候选，静默按 1 处理会让客户端少拿结果 |
 | 采样参数 | ➖ | `temperature` / `top_p` / `max_tokens` / `stop` / `seed` / `presence_penalty` / `frequency_penalty` **收下即忽略，不报错**。Gemini 网页协议没有这些旋钮 |
 | `response_format` / `logprobs` | ➖ | 未实现，收下即忽略 |
@@ -765,6 +808,7 @@ internal/app/              全部实现
   conversation.go          服务端多轮续接（multi_turn）：匹配历史前缀，只发新增消息
   media.go                 生图 / 音乐 / 画布 / 视频：工具位 + 产物抽取与下载
   image_upscale.go         生图下载原图/放大（rpc c8o8Fe，开关 image_upscale）
+  image_fallback.go        生图上游出错时改用文本模型出图（开关 image_fallback_models）
   search.go                联网搜索引用来源抽取
   strict_model.go          严格模型校验：识别静默降级、按（账号, 模型）冷却
   xsrf.go                  带 cookie 时必需的 XSRF token：抓取 + 按 cookie 缓存 + 过期自愈
@@ -774,11 +818,12 @@ internal/app/              全部实现
   videos.go                /v1/videos 异步视频任务
   video_cooldown.go        视频额度用完的账号冷却 + 任务内换号
   video_quota.go           /admin/api/video-quota：按账号读历史统计视频用量
+  quota.go                 /admin/api/quota：按账号查网页用量页的额度（jSf9Qc）
   mcp.go                   MCP server（/mcp）：web_search 等工具
   mcp_media.go             MCP 媒体工具：生图 / 音乐 / 视频
   sse.go                   SSE 写出器（懒发 header，失败仍能返回 502 JSON）
   ratelimit.go             每 IP slot 独立并发 / RPM / RPH 限流
-  tokenizer.go             tiktoken cl100k_base 单例
+  tokenizer.go             tiktoken o200k_base 单例
   apikey.go                API key（启动参数锁定 / 面板可轮换 双轨）
   db.go                    数据库 schema（SQLite / MySQL / PostgreSQL 共用）：sessions / requests / accounts / kv
   dbdialect.go             多数据库方言：SQL_DSN 选 MySQL / PostgreSQL，占位符改写
@@ -804,11 +849,11 @@ docker-compose.yml         单容器，默认拉 ghcr 镜像，sqlite 挂 volume
 ## 限制
 
 - **单 IP 上限**：突发地打，实测 **80-180 次请求**后被重定向到 sorry 页（连接复用能多打约 60%：并发 10 时复用 172/177、每次新建 106/109）。但**平缓打几乎打不满**——静态 IP 上 10 次/分钟连打 800 次没被拦。默认 `per_ip_rph=80` 取的是区间下沿 → 要放大产能配代理池，或按低速率跑并调高限额
-- **登录态功能**：生图（`gemini-image`）、音乐（`gemini-music`）、画布（`gemini-canvas`）、生视频（`gemini-video`，只有 Pro 号——免费号被内容政策拒）已实现；深度研究没实现（多步异步流程）
+- **登录态功能**：生图（`gemini-image`）、动图（`gemini-gif`）、音乐（`gemini-music`）、画布（`gemini-canvas`）、生视频（`gemini-video`，只有 Pro 号——免费号被内容政策拒）已实现；深度研究没实现（多步异步流程）
 - **Function calling**：prompt 级实现，模型不一定每次都按格式返回（OpenAI 真协议层我们做不到）
 - **多模态**：读图/读视频要挂 cookie；生图/音乐/画布/生视频挂 cookie 可用，其中生视频还要 Pro/付费号
-- **长上下文有两堵墙**：请求体约 13 万字节、附件约 16 万字节（后者是模型能看到的内容**总量**，切成多份附件不涨额度）。挂 cookie 只能把可用长度从 13 万提到约 16 万，真正的长对话仍需客户端自己压缩
-- **token 数**：用 tiktoken 估算（Gemini 真 tokenizer 未公开），跟真值偏差 ±20% 以内
+- **长上下文看账号**：匿名和免费号模型只看约 11 万 token（正文和附件共用，转附件不扩容），超过约 9 万 token 我们直接报 400；付费号转附件能读到约 100 万 token（只测过 Ultra）。免费号上真正的长对话仍需客户端自己压缩
+- **token 数**：用 tiktoken o200k_base 估算（Gemini 真 tokenizer 未公开），跟 Gemma 分词器对照偏差在 ±12% 以内（中文数多、代码数少）
 - **Cookie 有效性靠鉴权失败判断**：连续 3 次鉴权失败才自动停用（网络错误和 `/sorry` 拦截不算）。`last_ok_at` 只说明"这个 cookie 参与的请求成功过"，不等于它仍然有效——cookie 过期后 Gemini 不报错，只是把你当匿名用户，纯文本请求照样 200
 - **Chrome 导出的 cookie 可能续不了**：新版 Chrome 的 Device Bound Session Credentials 把会话绑在设备上，`__Secure-1PSIDTS` 换发会 401。用 Firefox 导出即可长期续命
 
@@ -871,12 +916,12 @@ Docker 用默认 bridge 网络时上游可能返回空内容（Google 拒绝某�
 
 `/v1/responses` 和 `/v1/chat/completions` 可给每条独立会话设置不同的 `prompt_cache_key`，同一条会话后续保持不变；`user` 也参与会话作用域区分。`prompt_cache_key` 在这里仅用于**本地会话隔离**，不会向 Google 创建提示词缓存。共用 API key 的客户端应自行提供不同的会话标识，否则相同历史可能匹配同一个本地会话。Responses 只传 `previous_response_id` 不能替代完整历史。API 的 token 用量仍是本地对完整历史的估算，不是 Google 返回的真实用量或 `cached_tokens`。
 
-开启「打印请求日志」后，`[conv] 续接命中` 表示匹配了本地会话；结合请求是否成功判断续接结果。它不能证明 Google 模型内部的缓存命中。需要复用网页会话时保留会话；「临时对话」在多轮开启时不会生效。若选择每次独立请求，可用「临时对话」或「自动删网页会话」减少网页列表中的会话。
+开启「打印请求日志」后，`[conv] 续接命中` 表示匹配了本地会话；结合请求是否成功判断续接结果。它不能证明 Google 模型内部的缓存命中。多轮要靠网页上留着的会话续接，「临时对话」在多轮开启时不会生效；不想让多轮会话一直留在账号里，可以同时打开「自动删网页会话」，会话不再续接（空闲 90 分钟过期、续接失败等）后自动删掉。若选择每次独立请求，可用「临时对话」或「自动删网页会话」减少网页列表中的会话。
 
 ### 能当 Cursor / Dify / WorkBuddy 这类 agent 工具的后端吗？
 
-能接（OpenAI 兼容），纯聊天和写代码没问题；但网页端**单次请求约 13 万字节封顶**（挂 cookie 约 16 万），
-agent 工具一次塞几万字系统提示和历史时容易答非所问、看起来变笨——这是网页端模型的先天限制，不是接入方式的问题。
+能接（OpenAI 兼容），纯聊天和写代码没问题；但匿名和免费号模型只看约 11 万 token（超过约 9 万我们直接报 400），
+agent 工具一次塞几万字系统提示和历史，几轮就到——这是网页端模型的先天限制，不是接入方式的问题；付费号能到约 100 万 token。
 Function calling 是 prompt 级实现，模型不一定每次都按格式返回。
 
 ### 有 gemini-3.8-flash 吗？

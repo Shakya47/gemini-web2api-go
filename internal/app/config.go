@@ -40,7 +40,7 @@ type Config struct {
 	FallbackAnon bool `json:"fallback_anon"`
 	// 是否自动从 /app 页面抓最新 bl 版本号。默认 true。
 	GeminiBLAuto bool `json:"gemini_bl_auto"`
-	// 单次请求 prompt 的 UTF-8 字节上限，0 = 不限。
+	// 单次请求 prompt 的 UTF-8 字节上限，0 或超过 70 万都按 70 万算（promptInlineMaxBytes）。
 	MaxPromptBytes int `json:"max_prompt_bytes"`
 	// 是否走 Gemini 原生 conversation_id 服务端多轮。默认 false，见 conversation.go。
 	MultiTurn bool `json:"multi_turn"`
@@ -86,6 +86,9 @@ type Config struct {
 	QueueMaxDepth     int  `json:"queue_max_depth"`
 	PacingDelaySec    int  `json:"pacing_delay_sec"`
 	QueueHeartbeatSec int  `json:"queue_heartbeat_sec"`
+	// gemini-image 上游出错（出错话术、重试用完）时按顺序改用的文本模型，逗号分隔（#134）。
+	// 空 = 不换（默认）。见 image_fallback.go。
+	ImageFallbackModels string `json:"image_fallback_models"`
 }
 
 var (

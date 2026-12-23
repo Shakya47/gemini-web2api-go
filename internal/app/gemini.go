@@ -111,6 +111,9 @@ type ModelConfig struct {
 	AnonMode int
 	// VideoAspect is the inner[55] aspect code for video: 16 = 16:9 (default), 17 = 9:16.
 	VideoAspect int
+	// ToolOption 是工具的选项编号，发在 inner[55]=[[ToolOption]]（编号取自 otAQ7b 的选项组，
+	// 2026-12-15 抓包）：生图工具 14 下 64=GIF（toolOptionGIF）。视频的画幅仍走 VideoAspect。
+	ToolOption int
 	// PinAccountID forces the request onto one cookie-pool account (no fallback to
 	// others). Required to continue a conversation, which lives in that account.
 	PinAccountID int64
@@ -201,6 +204,8 @@ var Models = map[string]ModelConfig{
 	// 取回，以 base64 data URL 塞进 content 返回。都要登录态，没 cookie 时不暴露。
 	"gemini-image": {HexID: hexFlash36, Mode: 1, Tool: toolImage, Desc: "Image generation (Nano Banana); returns a base64 data URL; needs a signed-in cookie"},
 	"gemini-music": {HexID: hexFlash36, Mode: 1, Tool: toolMusic, Desc: "Music generation (Lyria, ~30s); returns a base64 data URL; needs a signed-in cookie"},
+	// 动图：生图工具 + 选项 64，上游走视频那条异步链路，成品在 hNvQHb 里（见 fetchGIFArtifacts）。
+	"gemini-gif":   {HexID: hexFlash36, Mode: 1, Tool: toolImage, ToolOption: toolOptionGIF, Desc: "Animated GIF generation (async, ~30-60s, 640x360); returns a base64 data URL; needs a signed-in cookie (verified on a paid account)"},
 	"gemini-video": {HexID: hexFlash36, Mode: 1, Tool: toolVideo, Desc: "Video generation (Veo, async); returns a base64 data URL; needs a signed-in cookie (usually a paid account)"},
 	// 画布：生成 immersive 交互 HTML 文档，内联返回（不是二进制、不用下载）。要登录态。
 	"gemini-canvas": {HexID: hexFlash36, Mode: 1, Tool: toolCanvas, Desc: "Canvas: generates an interactive HTML document (returned inline as a ```html block); needs a signed-in cookie"},
@@ -252,8 +257,10 @@ func applyMode8Slots(inner []interface{}) {
 }
 
 // applyNoHangSlots 给付费号容易挂起的 mode 补槽。signedIn 为真表示这次带登录 cookie，
-// paid 为真表示查到这个号是付费档（jSf9Qc 档位 > 1，见 tier.go），tw 是思考档（header 下标 15）。
-func applyNoHangSlots(inner []interface{}, mode int, signedIn, paid bool, tw int) {
+// tier 是 jSf9Qc 查到的档位（> 1 付费、tierWorkspace 是 Workspace 号、0 查不到，见 tier.go），
+// tw 是思考档（header 下标 15）。
+func applyNoHangSlots(inner []interface{}, mode int, signedIn bool, tier int, tw int) {
+	paid := tier > 1
 	if mode == 8 {
 		applyMode8Slots(inner)
 	}
@@ -273,6 +280,14 @@ func applyNoHangSlots(inner []interface{}, mode int, signedIn, paid bool, tw int
 	if mode == 3 && signedIn {
 		inner[49] = 40
 	}
+	// Workspace 号（#146）例外：带 49=40 请求 Neon / Carbon，上游 0.2 秒回 1061「Gemini isn't
+	// available for your account」，提报人 3 个号 100% 出现。同号对照：49=0 时 Neon、Neon High、
+	// Carbon 都正常（8-15 秒），完全不填 49 的 Carbon 挂起；浏览器的 Carbon 请求发的也是 49=0。
+	// Hydrogen 不受影响（Workspace 不算付费号，本来就不补）。mode 8 其余槽照旧，91=1、98=1 跟
+	// 浏览器一致。我们手上没有 Workspace 号，这条按提报人的对照数据改。
+	if signedIn && tier == tierWorkspace && (mode == 3 || mode == 8) {
+		inner[49] = 0
+	}
 }
 
 // temporaryChatEligible 判断这次请求该不该走网页端原生「临时对话」（inner[45]=1，#34）。
@@ -289,8 +304,19 @@ func temporaryChatEligible() bool {
 // hNvQHb 会话历史里，而临时对话的会话 hNvQHb 只回一个空壳（2026-12-03 Ultra 号，#102：
 // 视频开临时对话 3/3 取回失败、hNvQHb 约 266 字节无下载链，只去掉 inner[45] 那次取回 MP4；
 // 音乐同样失败）。生图不受影响，链接在生成响应里。不留会话改由取回后的自动删会话兜底。
-func temporaryChatFor(tool int) bool {
-	return temporaryChatEligible() && tool != toolVideo && tool != toolMusic
+// 动图（gemini-gif）走的是视频那条链路，成品也只在 hNvQHb 里，一样排除。
+func temporaryChatFor(mc ModelConfig) bool {
+	return temporaryChatEligible() && mc.Tool != toolVideo && mc.Tool != toolMusic && mc.ToolOption != toolOptionGIF
+}
+
+// toolOptionGIF 是生图工具（14）的「GIF」格式选项（otAQ7b 选项组 247：65=图片、64=GIF）。
+const toolOptionGIF = 64
+
+// gifPrompt 在提示词前写明要 GIF。真正让上游出动图的是提示词，选项 64 只是照浏览器发：
+// 2026-12-15 付费号老协议实测，只发 64、提示词不提 GIF 2/2 出静态图；提示词写 GIF、不发 64 2/2 出动图；
+// 两者都有 6/6 出动图（其中一次带了输入图）。
+func gifPrompt(prompt string) string {
+	return "Create an animated GIF: " + prompt
 }
 
 // availableModels 返回当前配置下值得暴露的模型。
@@ -453,8 +479,9 @@ func releaseSlot(proxyID int64) {
 //
 // 上游每帧带的是**到目前为止的全文**，不是新增部分，所以要跟已发出的做前缀
 // 比对。帧之间偶尔不满足前缀关系（模型改写、或 clean 掉的 artifact 落在边界
-// 上），这时宁可跳过也不能发——发了就等于把重复内容推给客户端，而已发出的
-// 内容收不回来。漏掉的部分由调用方在结束时用 remainingText 补齐。
+// 上）。已发出的内容收不回来，所以用 resyncOffset 在新帧里找到旧版那段对应的
+// 结尾，从那里接着发：客户端只差改写的那几个字，后面不丢也不重复（#135 #137）。
+// 之后 emitted 记新帧全文，后续帧照常前缀比对；收尾由调用方用 remainingText 补齐。
 //
 // 已知的一种改写：上游吐 URL 途中先把半截包成 `[http://10.9](http://10.9)`，下一帧
 // 再改成完整链接（#111）。半截链接一旦发出，之后每帧都对不上前缀，整段正文被丢掉。
@@ -462,7 +489,7 @@ func releaseSlot(proxyID int64) {
 // 字符到了再发；回复真以 URL 结尾的，由收尾的 remainingOf 补发。
 type deltaTracker struct {
 	emitted  string
-	diverged bool // 已记过一次前缀失配，避免每帧刷日志
+	diverged bool // 出现过前缀失配（测试和排查用）
 }
 
 var (
@@ -484,21 +511,20 @@ func trimUnstableTrailingLink(s string) string {
 	return s
 }
 
-// Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增或无法安全 diff 时返回 ""。
-// 前缀失配时不猜续发点（猜错会给客户端发重复或缺字的内容），只记一条日志：位置和长度
-// 够判断是哪种改写，不含正文。
+// Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增时返回 ""。
+// 前缀失配时从对齐点续发，记一条日志：位置和长度够判断是哪种改写，不含正文。
 func (d *deltaTracker) Push(fullText string) string {
 	safe := trimUnstableTrailingLink(cleanGeminiText(fullText))
 	if len(safe) <= len(d.emitted) {
 		return ""
 	}
 	if !strings.HasPrefix(safe, d.emitted) {
-		if !d.diverged {
-			d.diverged = true
-			logf("[stream] 上游改写了已发出的正文，之后的增量无法安全转发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节",
-				len(d.emitted), len(safe), commonPrefixLen(safe, d.emitted))
-		}
-		return ""
+		d.diverged = true
+		resume, cp, cost := resyncOffset(d.emitted, safe)
+		logf("[stream] 上游改写了已发出的正文，从对齐点续发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节，续发点 %d，对齐代价 %d",
+			len(d.emitted), len(safe), cp, resume, cost)
+		d.emitted = safe
+		return safe[resume:]
 	}
 	delta := safe[len(d.emitted):]
 	d.emitted = safe
@@ -611,11 +637,17 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	if mc.PinAccountID > 0 {
 		a := accountByID(mc.PinAccountID)
 		if a == nil || a.Status != "enabled" {
-			return &StreamResult{}, &pinnedAccountError{ID: mc.PinAccountID}
+			// 记上指定的号：账号是 0 的失败记录在面板上显示成「匿名」，会被当成走了匿名（#138）
+			res := &StreamResult{AccountID: mc.PinAccountID}
+			if a != nil {
+				res.AccountLabel = accountDisplayName(a)
+			}
+			return res, &pinnedAccountError{ID: mc.PinAccountID}
 		}
 		acct = a
-	} else if !anonFirstEligible(mc, len(pending) > 0) {
-		a, s, err := pickAccountForModel(mc, exclude)
+	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
+		// 匿名优先也不走匿名：正文超过匿名的上限，只有付费号读得下
+		a, s, err := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 		if err != nil {
 			return &StreamResult{}, err
 		}
@@ -660,10 +692,16 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		skip = busy
 	}
 	if !slotOK {
+		// 号已经挑好了，只是拿不到出口（429 / proxy_unavailable）：记上这个号。账号是 0 的
+		// 失败记录在面板上显示成「匿名」，没开匿名优先的人会以为请求走了匿名（#138）。
+		if acct != nil {
+			cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
+		}
 		return attrib(slotErr)
 	}
 	picked = p
-	defer releaseSlot(picked.ID) // picked.ID=0 表示直连 slot
+	// 严格绑定下取 XSRF 换号时会连出口一起换（见下面挑号循环），所以按退出时的 picked 释放。
+	defer func() { releaseSlot(picked.ID) }() // picked.ID=0 表示直连 slot
 
 	// picked.URL 为空 = 直连 slot。代理只有代理池一个入口，没有别的兜底出口了
 	// （原来那个「静态代理」字段已并进池子，见 seedProxiesFromConfig）。
@@ -674,7 +712,9 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	// 最多试 maxCookieTries 个。不这么做的话，池子里 2 个号坏 1 个就会让大约一半
 	// 请求挂掉，而每次失败看起来都像上游的问题，用户只会觉得"成功率莫名很低"。
 	//
-	// 换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 默认换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 严格绑定例外：绑在别的出口上的号不能借用这个出口，它自己的出口有空位就连号带出口
+	// 一起换；否则三个号各绑一个出口时，第一个号的出口一断，整个请求一个号都换不了（#132）。
 	cookieStr, sapisid, xsrfToken := "", "", ""
 	authUser := 0 // 最终用上的那个号的账号序号（/u/N），匿名为 0
 	var lastCookieErr error
@@ -725,8 +765,9 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		}
 		// 救不回来：是 cookie 的错就记一次失败，让面板上看得出是哪个号该换了；
 		// 断网、出口被拦不记（见 xsrfErrBlamesCookie）。然后换下一个。
-		if xsrfErrBlamesCookie(err) {
-			markCookieByStatus(acct.ID, 401, err.Error())
+		markXSRFFailure(acct.ID, err)
+		if pickedOK && xsrfErrBlamesExit(err) {
+			recordProxyResult(picked.ID, false, err.Error())
 		}
 		lastCookieErr = err
 		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
@@ -741,11 +782,27 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		for id := range tried {
 			next[id] = true
 		}
-		acct, _ = pickCookieAccountExcept(next) // 取不到时返回 nil，循环自然结束
-		// 严格绑定：出口已经定了，绑在别的出口上的号不能借用这个出口。
-		for acct != nil && strictBoundElsewhere(acct, picked.ID) {
-			next[acct.ID] = true
-			acct, _ = pickCookieAccountExcept(next)
+		// 严格绑定：绑在别的出口上的号不能借用当前出口，要用就得拿到它自己出口的 slot，
+		// 拿不到（满了 / 冷却中）就跳过。这个判断放进挑号里，跳过的号不会被记成刚用过
+		// （见 pickCookieAccountWhere）。取不到时返回 nil，循环自然结束。
+		var moved Proxy
+		movedOK := false
+		acct, _ = pickCookieAccountWhere(next, func(a *CookieAccount) bool {
+			if !strictBoundElsewhere(a, picked.ID) {
+				return true
+			}
+			p2, ok, _ := acquireSlot(a.ProxyID)
+			if ok {
+				moved, movedOK = p2, true
+			}
+			return ok
+		})
+		if movedOK {
+			logf("[cookie] 严格绑定：换号 #%d，出口跟着换成 %s", acct.ID, moved.Name)
+			releaseSlot(picked.ID)
+			picked = moved
+			proxyURL = picked.URL
+			pickedOK = picked.ID > 0
 		}
 	}
 	if lastCookieErr != nil && cookieStr == "" {
@@ -756,6 +813,17 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
+			//
+			// 最后一个号是栽在出口上（抓 /app 断网、被拦，见 xsrfErrBlamesExit）时别让人去查 cookie：
+			// #132 的提示叫人「到 Cookie 池检测」，实际是号绑的代理断了。
+			if xsrfErrBlamesExit(lastCookieErr) {
+				hint := "本机直连就连不上，检查网络或配置代理"
+				if pickedOK {
+					hint = fmt.Sprintf("到面板「代理池」用「测试」检查出口 %s，或在「Cookie 池」给号换绑出口", picked.Name)
+				}
+				return attrib(fmt.Errorf("cookie 池里 %d 个账号抓 /app 都失败（最后一个：%w）；像是出口的问题，不是 cookie：%s",
+					len(tried), lastCookieErr, hint))
+			}
 			return attrib(fmt.Errorf("cookie 池里 %d 个账号都不可用（最后一个：%w）；"+
 				"到面板「Cookie 池」用「检测」按钮逐个排查，或打开 fallback_anon 降级匿名",
 				len(tried), lastCookieErr))
@@ -774,20 +842,59 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		geminiBase(authUser), currentBL(proxyURL), reqid,
 	)
 
-	// 附件上传要 cookie，而且必须走跟正式请求同一个号、同一个出口，所以排在这里。
-	if len(pending) > 0 {
-		if cookieStr == "" {
-			return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
-				"anonymous uploads succeed but referencing them in a conversation is " +
-				"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
+	// 附件上传与超长 prompt 转附件都要 cookie，且必须走跟正式请求同一个号、同一个出口，
+	// 所以排在这里；同时有多个附件或需要附带 message.txt 时并发上传并保持原有顺序。
+	budget := inlinePromptBudget(rtCfg().MaxPromptBytes)
+	if len(pending) > 0 && cookieStr == "" {
+		return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
+			"anonymous uploads succeed but referencing them in a conversation is " +
+			"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
+	}
+	// 档位决定长对话怎么发（见 routePrompt），后面补防挂槽也要用。超长的在上传任何东西之前就报错。
+	tier := 0
+	if cookieStr != "" {
+		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		noteAccountTier(cookieID, tier)
+	}
+	needCtxFile, limitErr := routePrompt(prompt, rtCfg().MaxPromptBytes, cookieStr != "", tier)
+	if limitErr != nil {
+		return attrib(limitErr)
+	}
+
+	var (
+		pendingRefs []fileRef
+		pendingErr  error
+		ctxPrompt   string
+		ctxFiles    []fileRef
+		ctxUsed     bool
+		ctxErr      error
+	)
+	if len(pending) > 0 && needCtxFile {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			pendingRefs, pendingErr = uploadPendingBatch(cookieStr, authUser, proxyURL, pending)
+		}()
+		go func() {
+			defer wg.Done()
+			ctxPrompt, ctxFiles, ctxUsed, ctxErr = prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL)
+		}()
+		wg.Wait()
+	} else {
+		if len(pending) > 0 {
+			pendingRefs, pendingErr = uploadPendingBatch(cookieStr, authUser, proxyURL, pending)
 		}
+		if pendingErr == nil && needCtxFile {
+			ctxPrompt, ctxFiles, ctxUsed, ctxErr = prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL)
+		}
+	}
+	if pendingErr != nil {
+		return attrib(pendingErr)
+	}
+	if len(pendingRefs) > 0 {
 		nImg, nVid, nAudio, nFile := 0, 0, 0, 0
-		for _, u := range pending {
-			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name, u.Mime)
-			if uerr != nil {
-				return attrib(fmt.Errorf("上传附件 %s 失败: %w", u.Name, uerr))
-			}
-			files = append(files, fileRef{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime})
+		for _, u := range pendingRefs {
 			switch {
 			case u.Kind == 1:
 				nImg++
@@ -799,24 +906,19 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 				nFile++
 			}
 		}
+		files = append(files, pendingRefs...)
 		logf("[attachments] 上传了 %d 张图 / %d 个视频 / %d 个音频 / %d 个文件", nImg, nVid, nAudio, nFile)
 	}
-
-	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
-	// 而且必须走跟正式请求同一个出口。
-	budget := rtCfg().MaxPromptBytes
-	if p, f, used, ferr := prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL); ferr != nil {
-		return attrib(ferr)
-	} else if used {
-		prompt = p
-		files = append(files, f...)
+	if ctxErr != nil {
+		return attrib(ctxErr)
 	}
-	if budget > 0 && len(prompt) > budget {
-		return attrib(&PromptTooLongError{
-			Bytes: len(prompt), Budget: budget, HasCookie: cookieStr != "",
-		})
+	if ctxUsed {
+		prompt = ctxPrompt
+		files = append(files, ctxFiles...)
 	}
-
+	if mc.ToolOption == toolOptionGIF {
+		prompt = gifPrompt(prompt)
+	}
 	inner := make([]interface{}, innerSlots)
 	if len(files) > 0 {
 		// 形状逐字取自浏览器抓包：
@@ -866,7 +968,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	// 临时对话（#34）：inner[45]=1 让这条不进账号的会话列表、不入训练。只在有登录
 	// cookie 时发——匿名本就不落账号，发了也没意义且没验过。multi_turn 开着时
 	// temporaryChatEligible 直接为假（两者冲突，见那里）。视频、音乐不发，见 temporaryChatFor。
-	tempChat := temporaryChatFor(mc.Tool) && cookieStr != ""
+	tempChat := temporaryChatFor(mc) && cookieStr != ""
 	if tempChat {
 		inner[45] = 1
 	}
@@ -884,8 +986,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, cookieStr != "",
-		cookieStr != "" && paidAccount(cookieStr, sapisid, xsrfToken, proxyURL, authUser), tw)
+	applyNoHangSlots(inner, mc.Mode, cookieStr != "", tier, tw)
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
 	if mc.Tool > 0 {
 		inner[49] = mc.Tool
@@ -900,6 +1001,8 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 			aspect = 17
 		}
 		inner[55] = []interface{}{[]interface{}{aspect}}
+	} else if mc.ToolOption > 0 {
+		inner[55] = []interface{}{[]interface{}{mc.ToolOption}}
 	}
 
 	innerJSON, err := json.Marshal(inner)
@@ -1065,6 +1168,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 				xsrfRetried = true
 				invalidateXSRF(cookieStr)
 				if tok, e := getXSRF(cookieStr, authUser, proxyURL); e == nil {
+					xsrfToken = tok
 					body = buildBody(tok)
 					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
 					setAuthUserHeaders(geminiHeaders, authUser)
@@ -1099,7 +1203,18 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		// says "empty" — but the job is already queued upstream. Retrying here generates
 		// one extra video per attempt (burning daily quota). Once a conversation id
 		// exists, treat it as accepted and let fetchMediaArtifacts poll hNvQHb.
-		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
+		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) && !gifAccepted(mc.Tool, string(raw)) {
+			if hasBardError(string(raw), 1061) {
+				lastErr = errAccountNoGemini
+				logf("账号 #%d 回 1061（Gemini 对这个号不可用），不重试", cookieID)
+				break
+			}
+			// 不是出口的问题，不记代理健康度
+			if upstreamRejectedTooLarge(string(raw), len(prompt)) {
+				logf("上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
+				lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: cookieStr != "", Kind: limitUpstreamRejected}
+				break
+			}
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
 			if pickedOK {
 				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
@@ -1147,7 +1262,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。
 		// 生图被拒时没有图可取，跳过取回（否则白轮询 hNvQHb 十几秒），由 mediaReply 返回正文。
-		if (mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
+		if (mc.Tool == toolImage && (imageGenStarted(string(raw)) || gifJobQueued(string(raw)))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
 			mime := "image/png"
 			switch mc.Tool {
 			case toolMusic:
@@ -1160,9 +1275,14 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 				cid = extractConversationID(string(raw))
 			}
 			result.ConvCID, result.ConvRID = cid, rid
-			arts, rcid, aerr := fetchMediaArtifacts(
-				mc.Tool, string(raw), cid, rid,
-				cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
+			var arts []MediaArtifact
+			var rcid string
+			aerr := gifBlockedByTempChat(mc.Tool, tempChatHolds, string(raw))
+			if aerr == nil {
+				arts, rcid, aerr = fetchMediaArtifacts(
+					mc.Tool, string(raw), cid, rid,
+					cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
+			}
 			result.ConvRCID = rcid
 			if aerr != nil {
 				logf("[media] 取回产物失败: %v", aerr)
@@ -1652,6 +1772,25 @@ func textsInLine(line string) []string {
 // 不是模型真回答（#68）。
 var errUpstreamFailureReply = errors.New("upstream returned a failure reply (inner[31] set)")
 
+// errAccountNoGemini 是上游回 BardErrorInfo 1061「Gemini isn't available for your account」：
+// 0.2 秒回、没有内容帧（#146，Workspace 号带 inner[49]=40 时 100% 出现）。它是账号 + 请求
+// 形状决定的，不是瞬时抖动，重发只会原样再来一次，所以不进空响应重试。
+var errAccountNoGemini = errors.New("upstream: Gemini isn't available for this account (BardErrorInfo 1061)")
+
+var bardErrorCodeRe = regexp.MustCompile(`BardErrorInfo\\?",\[(\d+)`)
+
+// hasBardError 判断响应里有没有某个 BardErrorInfo 错误码。**只能拿来认具体的码**，不能用
+// 「有没有 BardErrorInfo」判失败：正常响应的结束帧也带 1096。
+func hasBardError(raw string, code int) bool {
+	want := strconv.Itoa(code)
+	for _, m := range bardErrorCodeRe.FindAllStringSubmatch(raw, -1) {
+		if m[1] == want {
+			return true
+		}
+	}
+	return false
+}
+
 // errUpstreamTimeout 标记新协议（processSession）等满 request_timeout_sec 的超时；
 // 老协议的超时由 http 客户端报出，靠 net.Error.Timeout() 认（见 isUpstreamTimeout）。
 var errUpstreamTimeout = errors.New("upstream timeout")
@@ -1746,6 +1885,27 @@ func hasFailureReply(raw string) bool {
 // queued upstream (a conversation was created), even without a text content frame.
 func videoAccepted(tool int, raw string) bool {
 	return tool == toolVideo && extractConversationID(raw) != ""
+}
+
+// gifAccepted：生图请求被上游转成异步动图时（见 gifJobQueued），响应同样只有受理帧、没有正文。
+// 当成空响应重试会再排一个动图（2026-12-15 实测重试 3 次，账号里多出 3 条会话、各出一个 GIF），所以跟视频一样放行，
+// 由 fetchMediaArtifacts 去轮询成品。
+func gifAccepted(tool int, raw string) bool {
+	return tool == toolImage && gifJobQueued(raw) && extractConversationID(raw) != ""
+}
+
+var errGIFTempChat = errors.New("Gemini turned this image request into an animated GIF, which can't be fetched " +
+	"while temporary_chat is on (a temporary conversation's history comes back empty). " +
+	"Use the gemini-gif model, or turn off temporary_chat")
+
+// gifBlockedByTempChat：gemini-image 的提示词里要了 GIF，上游转成异步动图，而这次发了临时对话（inner[45]=1
+// 且没被 49=40 废掉）。动图成品只在 hNvQHb 里，临时对话的会话历史是空壳，轮询注定落空：2026-12-15 付费号实测
+// 等满 180 秒没取到（视频同理，#102）。直接报错，不让客户端空等 3 分钟。gemini-gif 本身不发临时对话，走不到这里。
+func gifBlockedByTempChat(tool int, tempChatHolds bool, raw string) error {
+	if tool == toolImage && tempChatHolds && gifJobQueued(raw) {
+		return errGIFTempChat
+	}
+	return nil
 }
 
 // hasContentFrame 判断响应里到底有没有内容帧。

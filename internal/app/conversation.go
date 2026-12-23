@@ -48,6 +48,12 @@ var (
 // never left under an old fingerprint after Google advances it: concurrent
 // duplicates and forks start fresh instead of mutating the same upstream turn.
 func convTake(keys []string) (*convState, int) {
+	var expired []*convState
+	defer func() { // 在解锁之后跑
+		for _, st := range expired {
+			convRetire(st, convExpiredWhy())
+		}
+	}()
 	convMu.Lock()
 	defer convMu.Unlock()
 	for i := len(keys) - 2; i >= 0; i-- {
@@ -57,6 +63,7 @@ func convTake(keys []string) (*convState, int) {
 		}
 		delete(convStore, keys[i])
 		if time.Since(st.updated) > convTTL {
+			expired = append(expired, st)
 			continue
 		}
 		copy := *st
@@ -70,10 +77,20 @@ func convPut(key string, st *convState) {
 	if key == "" {
 		return
 	}
+	var dropped []retiredConv
+	defer func() { // 在解锁之后跑
+		for i := range dropped {
+			convRetire(&dropped[i].st, dropped[i].why)
+		}
+	}()
 	convMu.Lock()
 	defer convMu.Unlock()
 	snapshot := *st
 	snapshot.updated = time.Now()
+	// 同一段历史另起了一路新会话、回答又一模一样（重新生成时旧头已被取走），键相同，旧的那路被顶掉。
+	if old, ok := convStore[key]; ok && old.cid != snapshot.cid {
+		dropped = append(dropped, retiredConv{*old, "被同一段历史的新会话顶掉"})
+	}
 	convStore[key] = &snapshot
 	if len(convStore) > convMax {
 		// 简单淘汰：删掉过期的；还超就删最旧的一小批。
@@ -83,6 +100,7 @@ func convPut(key string, st *convState) {
 		for k, v := range convStore {
 			if time.Since(v.updated) > convTTL {
 				delete(convStore, k)
+				dropped = append(dropped, retiredConv{*v, convExpiredWhy()})
 				continue
 			}
 			if first || v.updated.Before(oldestT) {
@@ -90,9 +108,94 @@ func convPut(key string, st *convState) {
 			}
 		}
 		if len(convStore) > convMax && oldestK != "" {
+			dropped = append(dropped, retiredConv{*convStore[oldestK], fmt.Sprintf("会话数超过 %d，淘汰最旧的", convMax)})
 			delete(convStore, oldestK)
 		}
 	}
+}
+
+// convSweep 清掉过期的会话状态。过期的本来也续接不上，以前要等 convTake 碰到它、或总数超
+// convMax 才删；开着自动删会话时，网页上那条要等到这里才删得掉（#128）。调度器每分钟跑一次。
+func convSweep() {
+	var expired []*convState
+	convMu.Lock()
+	for k, v := range convStore {
+		if time.Since(v.updated) > convTTL {
+			delete(convStore, k)
+			expired = append(expired, v)
+		}
+	}
+	convMu.Unlock()
+	for _, st := range expired {
+		convRetire(st, convExpiredWhy())
+	}
+}
+
+func convExpiredWhy() string {
+	return fmt.Sprintf("空闲超过 %d 分钟", int(convTTL.Minutes()))
+}
+
+// retiredConv 是一路不会再续接的会话：过期了、被淘汰或被顶掉、续接失败。
+type retiredConv struct {
+	st  convState
+	why string
+}
+
+var (
+	convRetireCh   = make(chan retiredConv, 512)
+	convRetireOnce sync.Once
+	// convRetireGap：两次删除之间隔一会儿，一次扫出一批过期会话时别一下子全打出去。
+	convRetireGap = time.Second
+)
+
+// convRetire：开了「自动删网页会话」时，把一路不再续接的多轮会话交给后台，删掉网页上那条（#128）。
+// 多轮会话要靠服务端留着才能续接，出完结果不能像单轮那样马上删，只能等它不会再续接了再删。
+// 只管池里的号、拿到过 cid 的：匿名会话没有 accountID、也不落账号，首轮就失败的没有 cid。
+// 不阻塞，队列满了就不删、记日志。别在拿着 convMu 的时候调。
+func convRetire(st *convState, why string) {
+	if st == nil || st.cid == "" || st.accountID == 0 || !rtCfg().AutoDeleteConversation {
+		return
+	}
+	convRetireOnce.Do(func() { go convRetireWorker() })
+	select {
+	case convRetireCh <- retiredConv{*st, why}:
+	default:
+		logf("[conv-autodel] 待删队列满了，会话 %s 留着", st.cid)
+	}
+}
+
+func convRetireWorker() {
+	for r := range convRetireCh {
+		deleteRetiredConv(r.st, r.why)
+		time.Sleep(convRetireGap)
+	}
+}
+
+// deleteRetiredConv 用账号现在的 cookie 删：会话可能是一个多小时前建的，1PSIDTS 早就换过了。
+// 号已经从池里删掉或停用了就不删。走账号绑定的出口、占一个出口名额，跟发对话一样。
+func deleteRetiredConv(st convState, why string) {
+	a := accountByID(st.accountID)
+	if a == nil || a.Status != "enabled" {
+		logf("[conv-autodel] 账号 #%d 不在池里或已停用，会话 %s 留着", st.accountID, st.cid)
+		return
+	}
+	prefer := a.ProxyID
+	if prefer == 0 {
+		prefer = st.proxyID
+	}
+	p, ok, err := acquireSlot(prefer)
+	if !ok {
+		logf("[conv-autodel] 拿不到出口，会话 %s 留着：%v", st.cid, err)
+		return
+	}
+	defer releaseSlot(p.ID)
+	xsrf, err := getXSRF(a.Cookie, a.AuthUser, p.URL)
+	if err != nil {
+		logf("[conv-autodel] 账号 #%d 取不到 XSRF，会话 %s 留着：%v", a.ID, st.cid, err)
+		return
+	}
+	logf("[conv-autodel] 账号 #%d 的多轮会话 %s %s，删掉", a.ID, st.cid, why)
+	deleteConversation(st.cid, a.Cookie, extractSAPISID(a.Cookie), xsrf, p.URL, a.AuthUser)
 }
 
 // canonicalMessages retains the semantic message structure, including tools.
@@ -273,9 +376,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 			}
 		}
 	}
-	if xsrfErrBlamesCookie(err) {
-		markCookieByStatus(conv.accountID, 401, err.Error())
-	}
+	markXSRFFailure(conv.accountID, err)
 	logf("[conv] 账号 #%d 不可用：%v", conv.accountID, err)
 	return "", &convAccountUnusableError{AccountID: conv.accountID, Err: err}
 }
@@ -287,7 +388,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	p, slotOK, slotErr := acquireSlot(conv.proxyID)
 	if !slotOK {
-		return &StreamResult{}, slotErr
+		// 带上会话的号：账号是 0 的失败记录在面板上显示成「匿名」（#138）
+		return &StreamResult{AccountID: conv.accountID}, slotErr
 	}
 	defer releaseSlot(p.ID)
 	proxyURL := p.URL
@@ -313,6 +415,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if conv.isLogin && conv.cookie != "" {
 		tok, err := convXSRF(conv, proxyURL)
 		if err != nil {
+			if pickedOK && xsrfErrBlamesExit(err) {
+				recordProxyResult(p.ID, false, err.Error())
+			}
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
 		}
 		xsrf = tok
@@ -351,8 +456,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
-		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
+	tier := 0
+	if conv.isLogin {
+		tier = accountTier(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		noteAccountTier(conv.accountID, tier)
+	}
+	// 多轮不转附件。免费号 / 匿名超过上下文上限就报错；付费号只受正文硬上限管，callGeminiConv 判过了。
+	if e := freeContextError(prompt, conv.isLogin, tier); e != nil {
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, e
+	}
+	applyNoHangSlots(inner, mc.Mode, conv.isLogin, tier, tw)
 
 	innerJSON, _ := json.Marshal(inner)
 	outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
@@ -427,6 +540,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
 		}
+		if err == nil && statusCode == 200 && upstreamRejectedTooLarge(string(raw), len(prompt)) {
+			logf("[conv] 上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
+			lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: conv.isLogin, Kind: limitUpstreamRejected}
+			break
+		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
 				lastErr = fmt.Errorf("续接无内容帧（会话可能已失效，raw %d 字节）", len(raw))
@@ -482,6 +600,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		if pickedOK {
 			recordProxyResult(p.ID, true, "")
 		}
+		markCookieByStatus(conv.accountID, 200, "")
 		result := &StreamResult{
 			Emitted:          tracker.emitted,
 			EmittedReasoning: rtracker.emitted,
@@ -527,6 +646,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		prompt = buildPrompt(messages[prefixLen:], nil, nil)
 		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
 	}
+	// 多轮不转附件，正文超过硬上限就报错。挑号之前判，免得白占一个号。
+	if len(prompt) > promptInlineMaxBytes {
+		return "", nil, &StreamResult{}, &PromptTooLongError{
+			Kind: limitInlineMax, Bytes: len(prompt), Budget: promptInlineMaxBytes, HasCookie: hasCookie()}
+	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、
 	// 报错作废这路会话，客户端重试时当新会话全量重发，自然挑到别的号。
@@ -540,12 +664,17 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			// #20 匿名优先：模型不需要登录态时不占号（多轮已被 gate 限成无图无工具，附件
 			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
 			// last_used_at，调了不用等于白占一轮。
-			if !anonFirstEligible(mc, false) {
-				a, _, perr := pickAccountForModel(mc, exclude)
+			if !anonFirstEligible(mc, false) || tokensExceed(prompt, freeContextTokens) {
+				a, _, perr := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 				if perr != nil {
 					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
 					var unusable *convAccountUnusableError
 					if try > 0 && errors.As(err, &unusable) {
+						break
+					}
+					// 上一个号是免费号、正文超了它的上限：报这个超长
+					var ptl *PromptTooLongError
+					if try > 0 && errors.As(err, &ptl) {
 						break
 					}
 					var last *ModelDowngradedError
@@ -580,6 +709,8 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if err != nil {
 		// The old head was consumed before generation; an ambiguous failure must
 		// not restore it because the upstream may already have advanced.
+		// 客户端重试会另起新会话，这一路就废了。首轮失败的没有 cid，convRetire 不管。
+		convRetire(conv, "续接失败")
 		return "", nil, res, err
 	}
 	text := extractResponseText(res.Raw)
@@ -593,9 +724,39 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		text = appendArtifactMarkdown(text, res.Artifacts)
 	}
 	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		logf("[conv] unparseable tool_call (%s); retrying once on same conversation", dropped)
+		repairPrompt := fmt.Sprintf(
+			"Your previous ```tool_call``` block was not valid JSON (%s). "+
+				"Output ONLY a single valid ```tool_call``` JSON block with properly escaped strings, and no other text.",
+			dropped,
+		)
+		if retryRes, retryErr := runConversationTurn(repairPrompt, mc, conv, nil, nil); retryErr == nil {
+			retryText := extractResponseText(retryRes.Raw)
+			retryText, retryCalls, retryDropped := parseToolCallsDiag(retryText)
+			if len(retryRes.Artifacts) > 0 {
+				retryText = appendArtifactMarkdown(retryText, retryRes.Artifacts)
+			}
+			if retryText != "" || len(retryCalls) > 0 {
+				if res.EmittedReasoning != "" {
+					retryRes.Reasoning = res.Reasoning
+					retryRes.EmittedReasoning = res.EmittedReasoning
+				}
+				retryRes.TotalMs += res.TotalMs
+				text, toolCalls, dropped, res = retryText, retryCalls, retryDropped, retryRes
+			} else if retryDropped != "" {
+				dropped = retryDropped
+				res = retryRes
+			}
+		} else {
+			logf("[conv] 让模型重写 tool_call 的那一轮没成：%v", retryErr)
+		}
+	}
+	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		convRetire(conv, "回复里只有解析不了的 tool_call")
 		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {
+		convRetire(conv, "回复没有内容")
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
 	// Save the exact logical assistant turn, including tool calls. Only the new

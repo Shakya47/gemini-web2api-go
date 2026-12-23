@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // keyCookieWants 是判断一条 cookie 是否"复制全了"要看的关键项。
@@ -320,4 +321,109 @@ func handleAdminCookieSync(w http.ResponseWriter, r *http.Request) {
 		"success": true, "id": res.ID, "action": res.Action,
 		"message": fmt.Sprintf(msg, res.ID),
 	})
+}
+
+// checkAllWorkers 是一键检测同时跑的号数。每个号只抓一次 /app；同一个出口的并发
+// 仍受 per_ip_concurrent 限制（满了 acquireCheckSlot 会等），这里只是不让上百个号
+// 一下全挤在等槽位上。
+const checkAllWorkers = 8
+
+// checkAllAccounts 对池里每个带 cookie 的号跑一次 checkAccountCookie，启用的、停用的
+// 都查（停用的号也要能看出是不是真死了）。结果按账号列表的顺序返回。
+func checkAllAccounts() []CookieCheck {
+	var accts []CookieAccount
+	for _, a := range accountList() {
+		if strings.TrimSpace(a.Cookie) != "" {
+			accts = append(accts, a)
+		}
+	}
+	out := make([]CookieCheck, len(accts))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < checkAllWorkers && w < len(accts); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				a := accts[i]
+				c := checkAccountCookie(a)
+				c.ID, c.Label = a.ID, accountDisplayName(&a)
+				out[i] = c
+			}
+		}()
+	}
+	for i := range accts {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return out
+}
+
+// handleAdminCookieCheckAll 是面板的「一键检测」（#147）：POST，同步跑完再返回。
+func handleAdminCookieCheckAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	results := checkAllAccounts()
+	valid, dead := 0, 0
+	for _, c := range results {
+		switch {
+		case c.OK:
+			valid++
+		case c.Dead:
+			dead++
+		}
+	}
+	logf("[cookies] 一键检测 %d 个号：有效 %d / 失效 %d / 检测不了 %d", len(results), valid, dead, len(results)-valid-dead)
+	writeJSON(w, 200, map[string]interface{}{
+		"results": results, "valid": valid, "dead": dead, "unknown": len(results) - valid - dead,
+	})
+}
+
+// handleAdminCookieDead 是面板的「删除已失效」（#147）。
+//
+//	GET  列出候选（见 deadAccountCandidates），面板拿去让用户确认
+//	POST {"ids":[...]} 删除确认过的号：只删此刻仍是候选的，别的跳过。确认弹窗开着的
+//	     时候号可能刚恢复，或者有新号被停用，所以不能「把当前候选全删」。
+func handleAdminCookieDead(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		items := deadAccountCandidates()
+		if items == nil {
+			items = []deadCandidate{}
+		}
+		writeJSON(w, 200, map[string]interface{}{"items": items})
+	case http.MethodPost:
+		var req struct {
+			IDs []int64 `json:"ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad json: " + err.Error()})
+			return
+		}
+		eligible := map[int64]bool{}
+		for _, c := range deadAccountCandidates() {
+			eligible[c.ID] = true
+		}
+		deleted, skipped := []int64{}, []int64{}
+		for _, id := range req.IDs {
+			if !eligible[id] {
+				skipped = append(skipped, id)
+				continue
+			}
+			if err := accountDelete(id); err != nil {
+				writeJSON(w, 500, map[string]interface{}{"error": err.Error(), "deleted": deleted})
+				return
+			}
+			clearCheckDead(id)
+			delete(eligible, id)
+			deleted = append(deleted, id)
+		}
+		logf("[cookies] 删除已失效：删了 %v，跳过 %v", deleted, skipped)
+		writeJSON(w, 200, map[string]interface{}{"deleted": deleted, "skipped": skipped})
+	default:
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+	}
 }

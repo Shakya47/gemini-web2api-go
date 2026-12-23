@@ -121,11 +121,16 @@ func startScheduler() {
 		daily := time.NewTicker(1 * time.Hour)
 		retention := time.NewTicker(6 * time.Hour)
 		proxyReload := time.NewTicker(60 * time.Second)
+		// 多轮会话过期清理（#128）：开着自动删会话时顺带删掉网页上那条。
+		convSweepTick := time.NewTicker(time.Minute)
+		// 会话保活：启动后先尽快刷一次 1PSIDTS（导入的票可能已经快到期），
+		// 之后按服务端在轮转页里指定的间隔走（实测 600 秒）。
 		rotate := time.NewTimer(firstRotateDelay)
 		defer hourly.Stop()
 		defer daily.Stop()
 		defer retention.Stop()
 		defer proxyReload.Stop()
+		defer convSweepTick.Stop()
 		defer rotate.Stop()
 
 		for {
@@ -138,6 +143,8 @@ func startScheduler() {
 				retentionSweep()
 			case <-proxyReload.C:
 				loadProxies()
+			case <-convSweepTick.C:
+				convSweep()
 			case <-rotate.C:
 				if s := GetScheduler(); s != nil && s.IsBusy() {
 					logf("[rotate] active request in-flight (slot busy); deferring cookie rotation by 15s")

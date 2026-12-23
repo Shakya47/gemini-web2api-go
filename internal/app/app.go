@@ -162,9 +162,12 @@ func Run() {
 		mux.HandleFunc("/admin/api/cookies/sync", requireAuth(handleAdminCookieSync))
 		mux.HandleFunc("/admin/api/queue/cancel", requireAuth(handleAdminCancelQueue))
 		mux.HandleFunc("/admin/api/queue/", requireAuth(handleAdminCancelQueue))
+		mux.HandleFunc("/admin/api/cookies/check-all", requireAuth(handleAdminCookieCheckAll))
+		mux.HandleFunc("/admin/api/cookies/dead", requireAuth(handleAdminCookieDead))
 		mux.HandleFunc("/admin/api/test", requireAuth(handleAdminTest))
 		mux.HandleFunc("/admin/api/video-quota", requireAuth(handleAdminVideoQuota))
 		mux.HandleFunc("/admin/api/quota", requireAuth(handleAdminQuota))
+		mux.HandleFunc("/admin/api/quota/usage", requireAuth(handleAdminQuotaUsage))
 		mux.HandleFunc("/admin/api/logs", requireAuth(handleAdminLogs))
 	}
 
@@ -217,7 +220,7 @@ func Run() {
 	fmt.Printf("  Impersonate: %s\n", rtCfg().Impersonate)
 	tokInfo := "chars/4 (fallback)"
 	if tokenizerOK {
-		tokInfo = "tiktoken cl100k_base"
+		tokInfo = "tiktoken o200k_base"
 	}
 	fmt.Printf("  Tokenizer:   %s\n", tokInfo)
 	fmt.Printf("  Per-IP 限流: 并发=%d / RPM=%d / RPH=%d\n",

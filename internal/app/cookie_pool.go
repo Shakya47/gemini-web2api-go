@@ -527,6 +527,18 @@ func pickCookieAccount() (*CookieAccount, bool) {
 // 轮转会让大约一半请求撞上坏号 —— 表现就是"成功率莫名其妙很低"，而每次失败
 // 看起来都像是上游的问题。
 func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
+	return pickCookieAccountWhere(skip, nil)
+}
+
+// pickCookieAccountWhere 同 pickCookieAccountExcept，另加一道 accept（nil = 都收）：
+// 不收的号跳过，**也不记成刚用过**。
+//
+// 先判断再记：之前严格绑定下是先挑（挑中就把 last_used_at 记成现在）、再看它是不是绑在
+// 别的出口上，不收的号也被记成刚用过。一个请求里撞上坏出口的号和被跳过的号记成同一秒，
+// 同一秒按 id 排，下个请求又挑回撞坏出口的那个号——#132 里同一个号连撞 10 次就是这样。
+//
+// accept 在 pickMu 里跑，里面别做慢操作，也别再调挑号函数（会死锁）。
+func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
 	pickMu.Lock()
 	defer pickMu.Unlock()
 	// 健康的排前面，同样健康的按最久未用轮转。
@@ -547,7 +559,7 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
 			continue
 		}
-		if skip[a.ID] {
+		if skip[a.ID] || (accept != nil && !accept(&a)) {
 			continue
 		}
 		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
@@ -628,9 +640,89 @@ func autoDisableIfDead(id int64) {
 	}
 }
 
+// checkDead 记最近一次检测明确判为失效的号（id → 结论），给「删除已失效」当候选依据。
+// 只在内存里，重启就清空；检测通过时清掉。断网、拿不到出口这类「检测不了」不改它。
+var (
+	checkDeadMu sync.Mutex
+	checkDead   = map[int64]string{}
+)
+
+func recordCheckDead(id int64, detail string) {
+	checkDeadMu.Lock()
+	checkDead[id] = detail
+	checkDeadMu.Unlock()
+}
+
+func clearCheckDead(id int64) {
+	checkDeadMu.Lock()
+	delete(checkDead, id)
+	checkDeadMu.Unlock()
+}
+
+// deadCandidate 是「删除已失效」的一个候选号。
+type deadCandidate struct {
+	ID     int64  `json:"id"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
+}
+
+// deadAccountCandidates 列出可以当「已失效」删掉的号。删除不可恢复，只收确定死了的：
+//   - 自动停用的：停用状态且连续鉴权失败 >= maxCookieAuthFailures。用户手动停用的号
+//     失败次数不会到这个数（停用后没人用它），不会被当成候选。
+//   - 最近一次检测判为失效、之后没成功过的：fail_count 还 > 0（成功一次就清零）。
+//
+// 断网、被 /sorry 拦、只失败过一两次的号都不算。
+func deadAccountCandidates() []deadCandidate {
+	checkDeadMu.Lock()
+	checked := make(map[int64]string, len(checkDead))
+	for id, d := range checkDead {
+		checked[id] = d
+	}
+	checkDeadMu.Unlock()
+	var out []deadCandidate
+	for _, a := range accountList() {
+		var reason string
+		switch {
+		case a.Status != "enabled" && a.FailCount >= maxCookieAuthFailures:
+			reason = fmt.Sprintf("连续 %d 次鉴权失败，已自动停用：%s", a.FailCount, a.LastError)
+		case checked[a.ID] != "" && a.FailCount > 0:
+			reason = "检测结果：" + checked[a.ID]
+		default:
+			continue
+		}
+		out = append(out, deadCandidate{ID: a.ID, Label: accountDisplayName(&a), Reason: reason})
+	}
+	return out
+}
+
+// checkSlotWait 是检测账号时等出口并发槽位的上限。同一个出口同时最多 per_ip_concurrent
+// 个请求，满了 acquireSlot 直接报错不排队；一键检测是并行跑的，号一多必然撞上。检测
+// 不急，等一下比报「拿不到出口」有用。
+const checkSlotWait = 30 * time.Second
+
+// acquireCheckSlot 是会等的 acquireSlot：只在「瞬时并发满了」时每 200ms 重试，直到 wait
+// 用完。每分钟 / 每小时额度满了不等（要等几十秒到一小时），照原样报错。
+func acquireCheckSlot(preferProxyID int64, wait time.Duration) (Proxy, bool, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		p, ok, err := acquireSlot(preferProxyID)
+		var rl *RateLimitError
+		if ok || !errors.As(err, &rl) || rl.Reason != "concurrent" || !time.Now().Before(deadline) {
+			return p, ok, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // CookieCheck 是一次 cookie 有效性检测的结果。
 type CookieCheck struct {
-	OK        bool   `json:"ok"`
+	ID    int64  `json:"id,omitempty"`    // 一键检测的结果里才填
+	Label string `json:"label,omitempty"` // 同上
+	OK    bool   `json:"ok"`
+	// Dead：明确是 cookie 失效（页面没有登录态、401/403、跳登录页且不是 #144 那种会话
+	// 还活着的情况，判据同 markXSRFFailure）。断网、被 /sorry 拦、拿不到出口时 OK 和
+	// Dead 都是 false：说明不了号的死活。
+	Dead      bool   `json:"dead"`
 	Detail    string `json:"detail"`
 	ProxyName string `json:"proxy_name"`
 	TookMs    int64  `json:"took_ms"`
@@ -645,7 +737,7 @@ type CookieCheck struct {
 // 只抓页面，不发对话，不消耗生成配额。
 func checkAccountCookie(a CookieAccount) CookieCheck {
 	t0 := time.Now()
-	picked, ok, err := acquireSlot(a.ProxyID)
+	picked, ok, err := acquireCheckSlot(a.ProxyID, checkSlotWait)
 	if !ok {
 		return CookieCheck{Detail: "拿不到出口：" + err.Error()}
 	}
@@ -662,12 +754,19 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	took := time.Since(t0).Milliseconds()
 	if err != nil {
 		// 断网、被拦这类不是 cookie 的错，不动健康度（也不算成功）
-		if xsrfErrBlamesCookie(err) {
-			markAccountResult(a.ID, false, err.Error())
+		markXSRFFailure(a.ID, err)
+		detail := explainCookieFailure(err)
+		if loginRedirectWhileAlive(a.ID, err) {
+			detail = "页面跳到了登录页，但这个号刚换发过 1PSIDTS、会话还活着，这次不计失败，稍后再检测"
 		}
-		return CookieCheck{Detail: explainCookieFailure(err), ProxyName: name, TookMs: took}
+		dead := xsrfErrBlamesCookie(err) && !loginRedirectWhileAlive(a.ID, err)
+		if dead {
+			recordCheckDead(a.ID, detail)
+		}
+		return CookieCheck{Dead: dead, Detail: detail, ProxyName: name, TookMs: took}
 	}
 	markAccountResult(a.ID, true, "")
+	clearCheckDead(a.ID)
 	detail := "登录态有效"
 	if extractSAPISID(a.Cookie) == "" {
 		detail += "，但缺 SAPISID（算不出授权头，部分接口会被当匿名）"
@@ -794,6 +893,51 @@ func updateAccountCookie(id int64, cookie string) {
 	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
 }
 
+// markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
+// 断网、出口被拦不记（见 xsrfErrBlamesCookie）；跳登录页但会话刚证明过还活着的
+// 也不记（见 loginRedirectWhileAlive）。
+func markXSRFFailure(id int64, err error) {
+	var shared *sharedXSRFError
+	if errors.As(err, &shared) {
+		return // 同一次抓取的失败由去抓的那个请求记，见 sharedXSRFError
+	}
+	if loginRedirectWhileAlive(id, err) {
+		logf("[cookie] 账号 #%d 抓 /app 跳到登录页，但 %s 内哨兵刚换发过 1PSIDTS，会话还活着，不计失败",
+			id, sessionAliveWindow)
+		return
+	}
+	if xsrfErrBlamesCookie(err) {
+		markAccountResult(id, false, err.Error())
+	}
+}
+
+// loginRedirectWhileAlive 判断这次 /app 失败是不是「跳登录页，但会话刚证明过还活着」。
+//
+// /app 302 到 accounts.google.com 有两种来源：
+//   - cookie 缺 OSID：2026-11-21 实测去掉 OSID 每次都跳 ServiceLogin?osid=1，带上就 200，
+//     是 cookie 的错，要重新导出。
+//   - #144：带着 OSID，同一份 cookie 几秒之内 /app 一次 200 一次 302，同一时段哨兵每轮都
+//     换发出新 1PSIDTS，对话也照常回答。多轮续接路径上甚至是「抓页面失败 → 轮转换发成功
+//     → 再抓还是 302 → 记失败」，刚证明完活着就记它死，三次自动停用。
+//
+// 所以只有带着 OSID、且这个号刚被哨兵证明活着（sessionProvenAlive）时才不算 cookie 的错，
+// 这次照样换号，跟跳 /sorry 一样。缺 OSID 的、没有换发记录的（Chrome 设备绑定号、票真死了）
+// 照旧记失败——302 一律不记的话，真死又恰好表现为 302 的号永远不会被停用。
+//
+// 怎么证伪：有带 OSID 的号哨兵一直换发成功，/app 却一直 302 不恢复、对话也全部失败——
+// 那这种 302 也可能是真失效，这条豁免就错了（这种号在这条判据下不会被自动停用，
+// 只会每次被挑中时白抓一次页面再换号）。
+func loginRedirectWhileAlive(id int64, err error) bool {
+	var se *appPageStatusError
+	if !errors.As(err, &se) || se.MissingOSID {
+		return false
+	}
+	if se.Status < 300 || se.Status >= 400 || !strings.HasPrefix(se.Location, "accounts.google.com") {
+		return false
+	}
+	return sessionProvenAlive(id)
+}
+
 // xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。
 //
 // 只有这几种算：页面打开了但没有 SNlM0e（被当匿名）、401/403、3xx 跳到
@@ -818,6 +962,35 @@ func xsrfErrBlamesCookie(err error) bool {
 		return strings.HasPrefix(se.Location, "accounts.google.com")
 	}
 	return false
+}
+
+// xsrfErrBlamesExit 判断取 XSRF（抓 /app）失败要不要记到出口头上（recordProxyResult）。
+//
+// 算出口的：网络层错误（EOF、超时、代理连不上）、跳 /sorry（出口被 Google 拦）、429。
+// 不算的：cookie 的错（缺 SNlM0e、401/403）、跳登录页（缺 OSID 或 #144 那种上游抖动）、
+// 5xx（上游自己的错）、等别的请求那次抓取拿到的错（由去抓的请求记，见 sharedXSRFError）。
+//
+// 之前抓 /app 的失败一律不记：带 cookie 的请求第一步就是抓 /app，出口断了走不到
+// StreamGenerate（只有那里记），于是死出口永远不熔断，绑在它上面的号每个请求都撞一次（#132）。
+//
+// 怎么证伪：出口本身正常，却因为这里记的失败被熔断（比如某类 /app 网络错误其实是 Google
+// 那边的抖动，换出口也一样）——那这类错误就不该算出口的。
+func xsrfErrBlamesExit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var shared *sharedXSRFError
+	if errors.As(err, &shared) {
+		return false
+	}
+	if errors.Is(err, errMissingXSRFToken) || errors.Is(err, errXSRFFlightAborted) {
+		return false
+	}
+	var se *appPageStatusError
+	if errors.As(err, &se) {
+		return se.Status == 429 || strings.HasPrefix(se.Location, "www.google.com/sorry")
+	}
+	return true
 }
 
 // accountSyncResult 是 accountSync 的结果：动作是 added / updated / unchanged。

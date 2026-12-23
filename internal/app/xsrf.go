@@ -25,9 +25,17 @@ import (
 // 绑定，所以按 cookie 分别缓存。实测同一 token 可以复用，过期后服务端还是回 xsrf
 // 错误，调用方拿到这个错要 invalidate 再取一次。
 var (
-	xsrfMu    sync.Mutex
-	xsrfCache = map[string]xsrfEntry{}
+	xsrfMu      sync.Mutex
+	xsrfCache   = map[string]xsrfEntry{}
+	xsrfFlights = map[string]*xsrfFlight{}
+	xsrfGen     uint64
 )
+
+type xsrfFlight struct {
+	done chan struct{}
+	e    xsrfEntry
+	err  error
+}
 
 var errMissingXSRFToken = errors.New("no SNlM0e in page (cookie expired or not signed in)")
 
@@ -50,8 +58,11 @@ const (
 	xsrfRefreshAhead = 15 * time.Minute
 )
 
-// fetchAppTokensFn 便于测试替换。
-var fetchAppTokensFn = fetchAppTokens
+// fetchAppTokensFn / fetchPageTokensFn 便于测试替换。
+var (
+	fetchAppTokensFn  = fetchAppTokens
+	fetchPageTokensFn = fetchPageTokens
+)
 
 var snlm0eRe = regexp.MustCompile(`"SNlM0e":"([^"]{10,200})"`)
 
@@ -92,11 +103,56 @@ func invalidateXSRF(cookie string) {
 		return
 	}
 	xsrfMu.Lock()
+	xsrfGen++
 	for n := 0; n <= maxAuthUser; n++ {
-		delete(xsrfCache, xsrfKey(cookie, n))
+		k := xsrfKey(cookie, n)
+		delete(xsrfCache, k)
+		delete(xsrfFlights, "xsrf:"+k)
+		delete(xsrfFlights, "upload:"+k)
 	}
 	xsrfMu.Unlock()
 }
+
+// sharedXSRFError 包住「等别的请求那次 /app 抓取」拿到的错误。只有真去抓的那个请求
+// 记失败（markXSRFFailure 见到它就跳过）：一次抓取只是一次观察，N 个请求一起等它，
+// 失败了不能记 N 次——连续 3 次就自动停用，一次偶发失败会直接把号停掉。
+type sharedXSRFError struct{ err error }
+
+func (e *sharedXSRFError) Error() string { return e.err.Error() }
+func (e *sharedXSRFError) Unwrap() error { return e.err }
+
+// doXSRFFlight 合并同一 key 在冷缓存上的并发 /app 抓取，避免多请求或并发附件上传重复打页面。
+func doXSRFFlight(flightKey string, fn func() (xsrfEntry, error)) (xsrfEntry, error) {
+	xsrfMu.Lock()
+	if f, ok := xsrfFlights[flightKey]; ok {
+		xsrfMu.Unlock()
+		<-f.done
+		if f.err != nil {
+			return f.e, &sharedXSRFError{err: f.err}
+		}
+		return f.e, nil
+	}
+	f := &xsrfFlight{done: make(chan struct{})}
+	xsrfFlights[flightKey] = f
+	xsrfMu.Unlock()
+
+	defer func() {
+		xsrfMu.Lock()
+		if xsrfFlights[flightKey] == f {
+			delete(xsrfFlights, flightKey)
+		}
+		xsrfMu.Unlock()
+		close(f.done)
+	}()
+
+	// fn 中途 panic 时 defer 照样 close(done)，等待者会读到这个默认错误，
+	// 不会拿到空 token 当成功。
+	f.err = errXSRFFlightAborted
+	f.e, f.err = fn()
+	return f.e, f.err
+}
+
+var errXSRFFlightAborted = errors.New("XSRF page fetch aborted")
 
 // getXSRF 取该 cookie（第 authuser 个号）对应的 XSRF token；命中缓存且没过期就直接返回。
 // cookie 为空（匿名）时返回空串——匿名请求不需要这个字段。
@@ -116,14 +172,19 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 		xsrfMu.Unlock()
 		return e.token, nil
 	}
+	gen := xsrfGen
 	xsrfMu.Unlock()
 
-	e, err := fetchAppTokensFn(cookie, authuser, proxyURL)
+	e, err := doXSRFFlight("xsrf:"+key, func() (xsrfEntry, error) {
+		return fetchAppTokensFn(cookie, authuser, proxyURL)
+	})
 	if err != nil {
 		return "", err
 	}
 	xsrfMu.Lock()
-	xsrfCache[key] = e
+	if xsrfGen == gen {
+		xsrfCache[key] = e
+	}
 	xsrfMu.Unlock()
 	return e.token, nil
 }
@@ -155,9 +216,12 @@ func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx
 		xsrfMu.Unlock()
 		return e.pushID, e.pctx, nil
 	}
+	gen := xsrfGen
 	xsrfMu.Unlock()
 
-	e, err := fetchPageTokens(cookie, authuser, proxyURL)
+	e, err := doXSRFFlight("upload:"+key, func() (xsrfEntry, error) {
+		return fetchPageTokensFn(cookie, authuser, proxyURL)
+	})
 	if err != nil {
 		return "", "", err
 	}
@@ -167,7 +231,9 @@ func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx
 	// 没有 SNlM0e 的条目不进缓存，否则 getXSRF 会拿到空 token 当成功。
 	if e.token != "" {
 		xsrfMu.Lock()
-		xsrfCache[key] = e
+		if xsrfGen == gen {
+			xsrfCache[key] = e
+		}
 		xsrfMu.Unlock()
 	}
 	return e.pushID, e.pctx, nil

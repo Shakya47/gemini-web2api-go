@@ -23,7 +23,8 @@ import (
 //
 //  2. 浏览器 iframe 那条：先 GET RotateCookiesPage 拿会话 id，再 POST
 //     `[658,"<id>"]`。只刷新 SIDCC / `__Secure-1PSIDCC` / `__Secure-3PSIDCC`，
-//     间隔由页面 init(...) 最后一个参数给出（实测 600 秒）。
+//     间隔由页面 init(...) 最后一个参数给出（实测 600 秒）。哨兵在续的号不发
+//     这条（见 rotateAccount）。
 //
 // 以前只做了第 2 条，所以号大概半小时就死（issue #6）。Chrome 新版本还有
 // DBSC 设备绑定（GET /RotateBoundCookies + 签名 JWT），那条我们复刻不了；
@@ -44,6 +45,9 @@ const (
 	rotate1PSIDTSBody = `[000,"-0000000000000000000"]`
 	// 打太勤会 429。Gemini-API / notebooklm-py 都用 60 秒地板。
 	min1PSIDTSInterval = 60 * time.Second
+	// 哨兵换发成功之后多久之内，算这个号的会话「刚证明过还活着」（见 sessionProvenAlive）。
+	// 取一个轮转间隔（10 分钟）再加余量：定时保活正常在跑时，证明不会在两轮之间断档。
+	sessionAliveWindow = 15 * time.Minute
 )
 
 // 刷新 1PSIDTS 只带这一对。多带实测会 401。
@@ -52,13 +56,17 @@ var rotate1PSIDTSCookies = []string{"__Secure-1PSID", "__Secure-1PSIDTS"}
 var (
 	psidtsMu     sync.Mutex
 	psidtsLastAt = map[int64]time.Time{}
+	// psidtsOKAt 是每个号最近一次哨兵真的换发出新 __Secure-1PSIDTS 的时间，之后哨兵被拒
+	// （401/403）就删掉。psidtsLastAt 连 401、429 也记，不能拿来当证明。只存内存，重启后
+	// 没有记录，按「没证明」处理。
+	psidtsOKAt = map[int64]time.Time{}
 )
 
 // 页面里形如：init('4162200486104360679', 658.0, 0.0, 0.0, 600.0)
 // 第一个参数是这个会话的标识，最后一个是下次轮转的间隔秒数。
 var rotateInitRe = regexp.MustCompile(`init\('([^']{4,64})'\s*,\s*([0-9.]+)\s*,[^)]*?([0-9.]+)\s*\)`)
 
-// rotateAccount 给一个账号做一次保活：先刷 1PSIDTS，再刷 SIDCC。
+// rotateAccount 给一个账号做一次保活：先用哨兵刷 1PSIDTS；哨兵没在续这个号时再刷 SIDCC。
 // 返回服务端建议的下次间隔，以及这一轮实际刷新的 cookie 名。
 func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	proxyURL := ""
@@ -91,7 +99,16 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 		names = append(names, n...)
 	}
 
-	if left := sidccBackoffLeft(a.ID); left > 0 {
+	if sessionProvenAlive(a.ID) {
+		// 哨兵在续这个号（刚换发出 1PSIDTS、之后没被拒），SIDCC 那条不发（#136）：
+		//   - 续命靠的是 1PSIDTS。只刷 SIDCC、每 10 分钟一次的号照样 92 分钟死；
+		//     哨兵的响应里本来也带新的 __Secure-1PSIDCC。
+		//   - 紧跟在哨兵成功后面发的这条，issue 里贴过的日志全是同一秒 429
+		//     （identity.hfcr 600）；#136 两天 240 次没成过一次，号一直正常。
+		//     结果从来没被用上，只多两个请求和一行限流日志。
+		// 哨兵用不上的号照旧发：没有 __Secure-1PSID 的，哨兵被 401/403 的（Chrome
+		// 设备绑定号，sessionProvenAlive 永远为假）。
+	} else if left := sidccBackoffLeft(a.ID); left > 0 {
 		// 不发请求。记成错误，只在 1PSIDTS 也没刷到时才返回，面板按钮据此不显示「保活成功」。
 		sidccErr = fmt.Errorf("SIDCC 保活被限流，%s 后再试", left.Round(time.Second))
 	} else {
@@ -155,6 +172,7 @@ func tryRotate1PSIDTS(id int64, cookie, proxyURL string) (string, []string, erro
 	}
 	c2, names, err := rotate1PSIDTS(cookie, proxyURL)
 	note1PSIDTSAttempt(id, err)
+	note1PSIDTSProof(id, names, err)
 	if err != nil {
 		return cookie, nil, err
 	}
@@ -188,6 +206,39 @@ func note1PSIDTSAttempt(id int64, err error) {
 	psidtsMu.Lock()
 	psidtsLastAt[id] = time.Now()
 	psidtsMu.Unlock()
+}
+
+// note1PSIDTSProof 记下这次哨兵能不能证明会话还活着：响应里换发了新的
+// __Secure-1PSIDTS 就记时间；401/403 说明票被拒，删掉旧证明；429、网络错误、
+// 200 但没换发都说明不了什么，不动。
+func note1PSIDTSProof(id int64, names []string, err error) {
+	psidtsMu.Lock()
+	defer psidtsMu.Unlock()
+	if err != nil {
+		if msg := err.Error(); strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403") {
+			delete(psidtsOKAt, id)
+		}
+		return
+	}
+	for _, n := range names {
+		if n == "__Secure-1PSIDTS" {
+			psidtsOKAt[id] = time.Now()
+			return
+		}
+	}
+}
+
+// sessionProvenAlive 判断这个号的会话是不是刚证明过还活着：最近一次换发成功在
+// sessionAliveWindow 之内，且之后哨兵没被拒过。
+//
+// 判据的依据：哨兵对死票回 401（Firefox 号关窗 A/B 实测，票一断就 401、救不回来），
+// 能换发出新票说明 Google 那边这个登录会话是活的。Chrome 设备绑定号哨兵一直 401，
+// 永远没有证明，跟没有这个判据时一样。
+func sessionProvenAlive(id int64) bool {
+	psidtsMu.Lock()
+	defer psidtsMu.Unlock()
+	t, ok := psidtsOKAt[id]
+	return ok && time.Since(t) < sessionAliveWindow
 }
 
 // rotate1PSIDTS POST 哨兵 payload，把响应里的 Set-Cookie 合并回完整 cookie 串。
@@ -439,7 +490,7 @@ func fetchRotateParams(cookie, proxyURL string) (string, time.Duration, []string
 // rotateGet 取轮转页。它在浏览器里是个 iframe 导航，所以 sec-fetch 那组跟普通
 // XHR 完全不同（dest=iframe / mode=navigate / site=same-site），别套用默认值。
 func rotateGet(url, cookie, proxyURL string) (int, []string, []byte, error) {
-	return rotateDo("GET", url, map[string]string{
+	return rotateTransport("GET", url, map[string]string{
 		"Cookie":                    cookie,
 		"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
 		"Referer":                   "https://gemini.google.com/",
@@ -470,8 +521,11 @@ func rotatePostHeaders() map[string]string {
 
 func rotatePost(url string, headers map[string]string, body []byte, proxyURL string) (
 	int, []string, []byte, error) {
-	return rotateDo("POST", url, headers, body, proxyURL)
+	return rotateTransport("POST", url, headers, body, proxyURL)
 }
+
+// rotateTransport 是保活两条请求实际走的发送函数，测试换成假的上游，不碰网络。
+var rotateTransport = rotateDo
 
 // rotateDo 走跟正式请求同一个出口：保活从别的 IP 发，等于告诉上游这个会话在两处活动。
 //

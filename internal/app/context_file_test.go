@@ -51,17 +51,27 @@ func TestPrepareContextFile_Limits(t *testing.T) {
 		t.Errorf("expected unused when cookie is empty")
 	}
 
-	// Exceeds MaxContextFileBytes (160,000) -> returns PromptTooLongError
-	massivePrompt := strings.Repeat("Massive content. ", 12000) // ~200KB
-	_, _, _, err = prepareContextFile(massivePrompt, "latest", 20000, "dummy-cookie", 0, "")
-	if err == nil {
-		t.Fatalf("expected error when prompt exceeds MaxContextFileBytes")
+	// Over budget with cookie -> uploaded as message.txt attachment via uploadBytesFn (including >160KB for paid accounts)
+	origUpload := uploadBytesFn
+	t.Cleanup(func() { uploadBytesFn = origUpload })
+	var uploadedBytes int
+	uploadBytesFn = func(cookie string, authuser int, proxyURL string, data []byte, filename string, mimeTypes ...string) (string, error) {
+		uploadedBytes = len(data)
+		return "/contrib_service/ttl_1d/test-ref", nil
 	}
-	ptl, ok := err.(*PromptTooLongError)
-	if !ok {
-		t.Fatalf("expected *PromptTooLongError, got %T: %v", err, err)
+
+	massivePrompt := strings.Repeat("Massive content. ", 12000) // ~204KB
+	p, files, used, err = prepareContextFile(massivePrompt, "latest", 20000, "dummy-cookie", 0, "")
+	if err != nil {
+		t.Fatalf("unexpected error when converting large prompt to attachment: %v", err)
 	}
-	if ptl.Budget != MaxContextFileBytes {
-		t.Errorf("expected budget %d, got %d", MaxContextFileBytes, ptl.Budget)
+	if !used || len(files) != 1 || files[0].Name != contextFileName {
+		t.Fatalf("expected attachment conversion, got used=%v files=%+v", used, files)
+	}
+	if uploadedBytes != len(massivePrompt) {
+		t.Errorf("expected %d uploaded bytes, got %d", len(massivePrompt), uploadedBytes)
+	}
+	if !strings.Contains(p, "Latest user request:\nlatest") {
+		t.Errorf("expected formatted prompt with latest request, got: %s", p)
 	}
 }

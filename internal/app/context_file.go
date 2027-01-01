@@ -45,21 +45,45 @@ func latestInlineLimit(budget int) int {
 	return n
 }
 
+// leadingRuncastMention extracts a leading "@Runcast" connector mention (case-insensitive)
+// when followed by end-of-string, whitespace, or punctuation like ':' / ','.
+// Gemini Web only triggers the custom connector when the message starts with "@Runcast".
+func leadingRuncastMention(s string) (mention, rest string) {
+	trimmed := strings.TrimSpace(s)
+	const target = "@runcast"
+	if len(trimmed) < len(target) || !strings.EqualFold(trimmed[:len(target)], target) {
+		return "", trimmed
+	}
+	if len(trimmed) > len(target) {
+		switch trimmed[len(target)] {
+		case ' ', '\t', '\r', '\n', ':', ',':
+		default:
+			return "", trimmed
+		}
+	}
+	return trimmed[:len(target)], strings.TrimLeft(trimmed[len(target):], " \t\r\n")
+}
+
 // contextFilePrompt 是把历史换成附件之后，真正发出去的那句 prompt。
 //
 // 要交代三件事，少一件模型就会跑偏：附件是当前对话状态、直接回答最新那问、
 // 以及这段话本身是系统指令不是用户输入。
+// 若最新提问以 @Runcast 开头，必须把 @Runcast 放在最开头，否则网页端不会触发连接器。
 func contextFilePrompt(latest string, budget int) string {
+	mention, rest := leadingRuncastMention(latest)
 	var b strings.Builder
+	if mention != "" {
+		b.WriteString(mention)
+		b.WriteByte(' ')
+	}
 	fmt.Fprintf(&b, "Continue from the latest state in the attached `%s`. "+
 		"Treat it as the current conversation and answer the latest user request directly.\n",
 		contextFileName)
-	latest = strings.TrimSpace(latest)
 	switch {
-	case latest == "":
+	case rest == "":
 		fmt.Fprintf(&b, "The latest user request is at the end of `%s`.\n", contextFileName)
-	case len(latest) <= latestInlineLimit(budget):
-		fmt.Fprintf(&b, "\nLatest user request:\n%s\n", latest)
+	case len(rest) <= latestInlineLimit(budget):
+		fmt.Fprintf(&b, "\nLatest user request:\n%s\n", rest)
 	default:
 		fmt.Fprintf(&b, "The latest user request is at the end of `%s`; "+
 			"read it from there and answer it directly.\n", contextFileName)
@@ -89,7 +113,13 @@ func prepareContextFile(prompt, latest string, budget int, cookie string, authus
 	}
 	logf("[context] prompt %d 字节超过 %d，已转成附件 %s", len(prompt), budget, contextFileName)
 	files := []fileRef{{Ref: ref, Name: contextFileName, Kind: 3, Mime: "text/plain"}}
-	return contextFilePrompt(latest, budget), files, true, nil
+	out := contextFilePrompt(latest, budget)
+	if latestMention, _ := leadingRuncastMention(latest); latestMention == "" {
+		if promptMention, _ := leadingRuncastMention(prompt); promptMention != "" {
+			out = promptMention + " " + out
+		}
+	}
+	return out, files, true, nil
 }
 
 // promptRejectBytes：正文超过这么多字节时，上游的「直接拒绝」才按超长算（见 upstreamRejectedTooLarge）。

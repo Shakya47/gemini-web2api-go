@@ -259,6 +259,11 @@ func applyMode8Slots(inner []interface{}) {
 // applyNoHangSlots 给付费号容易挂起的 mode 补槽。signedIn 为真表示这次带登录 cookie，
 // tier 是 jSf9Qc 查到的档位（> 1 付费、tierWorkspace 是 Workspace 号、0 查不到，见 tier.go），
 // tw 是思考档（header 下标 15）。
+//
+// Note: inner[49]=40 is FEATURE_MODE_REMY (Gemini Web "Task mode", confirmed in
+// full-shell-shared JS: FEATURE_MODE_REMY=40, FEATURE_MODE_JANUS_REMY=41).
+// That is why paid Hydrogen/Neon/Carbon requests already execute in Task mode
+// and can trigger @Runcast MCP connectors directly.
 func applyNoHangSlots(inner []interface{}, mode int, signedIn bool, tier int, tw int) {
 	paid := tier > 1
 	if mode == 8 {
